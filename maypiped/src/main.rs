@@ -218,6 +218,14 @@ async fn connect(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSo
     if !token::matches(&app.token, given) {
         return (StatusCode::UNAUTHORIZED, "令牌不对，请在懒猫里重新打开应用").into_response();
     }
+    // 两端的转发协议不同就没法通信。要在取代正在用的连接之前拒绝。
+    if text("maypipe-tunnel") != Some(tunnel::PROTOCOL) {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            "显示组件和微服上的应用版本不一致，请检查网络，再重新打开应用",
+        )
+            .into_response();
+    }
     match *app.install.lock().unwrap() {
         Install::Running => {
             return (StatusCode::SERVICE_UNAVAILABLE, "正在下载程序，请稍后再试").into_response()
