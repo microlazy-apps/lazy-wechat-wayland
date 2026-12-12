@@ -21,7 +21,7 @@
     margin: 0; min-height: 100vh; padding: 48px 20px;
     display: grid; place-items: center; background: var(--page); color: var(--text);
   }
-  main { width: 100%; max-width: 760px; display: grid; gap: 16px }
+  main { width: 100%; max-width: 760px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 24px }
   h1 { font-size: 20px; line-height: 1.3; margin: 0 }
   h2 { font-size: 15px; margin: 0 }
@@ -130,7 +130,8 @@
 
   // ---- 打开微信：懒猫客户端在本机带了一个插件，能替网页启动程序
 
-  let openWhenInstalled = false
+  const NOT_INSTALLED = 505 // 插件找不到指定的版本
+  let installing = false
 
   function show(kind, text, button = true) {
     $('#status').dataset.kind = kind
@@ -145,42 +146,42 @@
       device = await new lzcAPIGateway('/_lzc/runtime/grpc/').currentDeviceURL()
     }
     const params = new URLSearchParams({ s: location.hostname, ...query })
-    return fetch(`${device.origin}/s/cde/${path}?${params}`, { cache: 'no-store', ...options })
+    const response = await fetch(`${device.origin}/s/cde/${path}?${params}`, { cache: 'no-store', ...options })
+    if (response.ok || response.status === NOT_INSTALLED) return response
+    throw new Error(`懒猫客户端返回 ${response.status} ${await response.text()}（${device.host}/s/cde/${path}）`)
   }
 
   const isRunning = async () => (await (await plugin('running')).text()).trim() === 'true'
-  const isInstalled = async () => ((await (await plugin('catlink/versions')).json()) ?? []).includes(client)
 
   async function open() {
-    show('busy', '正在打开…', false)
+    if (!installing) show('busy', '正在打开…', false)
     try {
-      if (await isRunning()) return show('on', '微信已经打开', false)
-      if (!await isInstalled()) return askToInstall()
+      if (!await isRunning()) {
+        const response = await plugin('attach', { v: client }, { method: 'POST', body: `token=${token}\n` })
+        if (response.status === NOT_INSTALLED) return askToInstall()
+      }
+      installing = false
       $('#setup').hidden = true
-      const response = await plugin('attach', { v: client }, { method: 'POST', body: `token=${token}\n` })
-      if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`)
       show('on', '微信已经打开', false)
     } catch (error) {
       console.error(error)
-      show('error', '打不开。请在 Mac 上用懒猫客户端打开这个应用。')
+      show('error', `打不开，请确认是在 Mac 的懒猫客户端里。${error.message}`)
     }
   }
 
   function askToInstall() {
-    const dir = `"$HOME/Library/Application Support/catlink/${client}"`
-    $('#command').textContent =
-      `mkdir -p ${dir} && curl -fsSL ${location.origin}/connect/client/${code} | tar -xz -C ${dir}`
+    if (installing) return
+    installing = true
+    // 解压完再移过去，免得装到一半就被启动。
+    const parent = '"$HOME/Library/Application Support/catlink"'
+    $('#command').textContent = `T=$(mktemp -d) && curl -fsSL ${location.origin}/connect/client/${code} | tar -xz -C "$T"`
+      + ` && mkdir -p ${parent} && mv "$T" ${parent}/${client}`
     $('#setup').hidden = false
-    openWhenInstalled = true
     show('busy', '第一次使用，需要先安装显示组件', false)
   }
 
   async function refresh() {
-    if (openWhenInstalled) {
-      if (!await isInstalled()) return
-      openWhenInstalled = false
-      return open()
-    }
+    if (installing) return open()
     if ($('#status').dataset.kind === 'on' && !await isRunning()) show('off', '微信没有打开')
   }
 
