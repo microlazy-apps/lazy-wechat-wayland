@@ -44,7 +44,7 @@
   button:disabled { opacity: .5; cursor: default }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
 
-  #setup { display: grid; gap: 12px }
+  #setup { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px }
   .command { display: flex; gap: 10px; align-items: center }
   .command code {
     flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; user-select: all;
