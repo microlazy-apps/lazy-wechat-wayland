@@ -13,5 +13,5 @@ application:
 services:
   wechat:
     # 由 build.sh 直接放到微服上；上架时换成懒猫仓库里的地址
-    image: maypipe/wechat:0.1.0
+    image: maypipe/wechat:dev
     shm_size: 512M
