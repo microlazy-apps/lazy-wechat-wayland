@@ -2,7 +2,8 @@
 //!
 //! - `/` 和 `/settings` 由懒猫登录保护：网页让懒猫客户端在 Mac 上启动 maypipe，并把令牌交给它；
 //! - `/connect` 不经懒猫登录（Mac 上的程序没有浏览器的登录状态），自己校验令牌；
-//! - `/connect/client/下载码` 供安装和更新时下载 Mac 端，下载码每次启动都换。
+//! - `/connect/install/下载码` 是安装 Mac 端的脚本，`/connect/client/下载码` 供安装和更新时下载，
+//!   下载码每次启动都换。
 
 mod app_info;
 mod session;
@@ -35,9 +36,11 @@ const USAGE: &str = "\
   MAYPIPED_APP_ID          程序的 app_id，用来查它的名称和图标
   MAYPIPED_CLIENT          Mac 端的安装包，去掉扩展名的文件名就是版本，旁边的 .sig 是签名
   LAZYCAT_APP_DEPLOY_UID   只允许这个懒猫用户打开首页
+  LAZYCAT_APP_DOMAIN       这个应用的域名，安装脚本从这里下载 Mac 端
 ";
 
 const PAGE: &str = include_str!("page.html");
+const INSTALL_SCRIPT: &str = include_str!("install.sh");
 
 #[derive(Clone, PartialEq)]
 enum Install {
@@ -50,11 +53,19 @@ struct App {
     token: String,
     owner: Option<String>,
     program: session::Program,
+    domain: String,
     client: Option<PathBuf>,
     download_code: String,
     install: Mutex<Install>,
     sessions: session::Sessions,
     settings: settings::Settings,
+}
+
+impl App {
+    /// Mac 端的版本，也是它在 Mac 上的目录名。
+    fn client_version(&self) -> &str {
+        self.client.as_ref().and_then(|path| path.file_stem()?.to_str()).unwrap_or_default()
+    }
 }
 
 #[tokio::main]
@@ -84,6 +95,7 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
         token: token::load_or_create(&data.join("maypipe-token"))?,
         owner: std::env::var("LAZYCAT_APP_DEPLOY_UID").ok().filter(|uid| !uid.is_empty()),
         program: session::Program { command, app_id: std::env::var("MAYPIPED_APP_ID").ok() },
+        domain: std::env::var("LAZYCAT_APP_DOMAIN").unwrap_or_default(),
         client: std::env::var_os("MAYPIPED_CLIENT").map(PathBuf::from),
         download_code: token::random()?,
         install: Mutex::new(if install.is_some() { Install::Running } else { Install::Done }),
@@ -98,6 +110,7 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
         .route("/", get(page))
         .route("/settings", get(read_settings).put(change_settings))
         .route("/connect", get(connect))
+        .route("/connect/install/{code}", get(install_script))
         .route("/connect/client/{code}", get(download_client))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(app.clone());
@@ -153,6 +166,20 @@ async fn change_settings(State(app): State<Arc<App>>, headers: HeaderMap, body: 
     }
 }
 
+/// 交给 `curl | sh` 运行。下载码失效时也返回脚本，用户才能在终端里看到原因。
+async fn install_script(State(app): State<Arc<App>>, Path(code): Path<String>) -> Response {
+    let script = if token::matches(&app.download_code, &code) {
+        INSTALL_SCRIPT
+            .replace("{{host}}", &app.domain)
+            .replace("{{client}}", app.client_version())
+            .replace("{{code}}", &app.download_code)
+    } else {
+        "echo '这条命令已失效，请刷新应用页面，再复制一次。' >&2; exit 1\n".into()
+    };
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], script)
+        .into_response()
+}
+
 async fn download_client(State(app): State<Arc<App>>, Path(code): Path<String>) -> Response {
     if !token::matches(&app.download_code, &code) {
         return (StatusCode::UNAUTHORIZED, "下载地址已失效，请刷新页面").into_response();
@@ -172,12 +199,11 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         Install::Done => "ready",
         Install::Failed => "failed",
     };
-    let client = app.client.as_ref().and_then(|path| path.file_stem()?.to_str()).unwrap_or_default();
     let signature = app.client.as_ref().and_then(|path| std::fs::read_to_string(path.with_extension("sig")).ok());
     let html = PAGE
         .replace("{{state}}", state)
         .replace("{{token}}", &app.token)
-        .replace("{{client}}", client)
+        .replace("{{client}}", app.client_version())
         .replace("{{signature}}", signature.unwrap_or_default().trim())
         .replace("{{code}}", &app.download_code);
     let headers = [(header::CACHE_CONTROL, "no-store"), (header::X_FRAME_OPTIONS, "DENY")];

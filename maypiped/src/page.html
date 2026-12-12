@@ -183,10 +183,7 @@
   function askToInstall() {
     if (installing) return
     installing = true
-    // 解压完再移过去，免得装到一半就被启动。
-    const parent = '"$HOME/Library/Application Support/catlink"'
-    $('#command').textContent = `T=$(mktemp -d) && curl -fsSL ${location.origin}/connect/client/${code} | tar -xz -C "$T"`
-      + ` && mkdir -p ${parent} && mv "$T" ${parent}/${client}`
+    $('#command').textContent = `curl -fsSL ${location.origin}/connect/install/${code} | sh`
     $('#setup').hidden = false
     show('busy', '第一次使用，需要先安装显示组件', false)
   }
