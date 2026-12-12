@@ -3,6 +3,7 @@ application:
   # 每个用户一份实例，聊天数据互相隔离
   multi_instance: true
   routes:
+    - /assets/=file:///lzcapp/pkg/content/
     - /=http://wechat:8080/
   # 命令行程序没有懒猫的登录状态，这个路径由 maypiped 自己校验令牌
   public_path:
@@ -11,5 +12,6 @@ application:
     test_url: http://wechat:8080/healthz
 services:
   wechat:
-    image: embed:wechat
+    # 由 build.sh 直接放到微服上；上架时换成懒猫仓库里的地址
+    image: maypipe/wechat:0.1.0
     shm_size: 512M

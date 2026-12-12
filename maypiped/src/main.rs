@@ -1,9 +1,12 @@
 //! maypiped：在容器里运行一个 Wayland 程序，经 WebSocket 交给 Mac 上的 maypipe 显示。
 //!
-//! - `/` 由懒猫登录保护，显示连接命令；
-//! - `/connect` 不经懒猫登录（命令行程序没有浏览器的登录状态），自己校验令牌。
+//! - `/` 和 `/settings` 由懒猫登录保护：网页让懒猫客户端在 Mac 上启动 maypipe，并把令牌交给它；
+//! - `/connect` 不经懒猫登录（Mac 上的程序没有浏览器的登录状态），自己校验令牌；
+//! - `/connect/client/下载码` 供首次安装时用 curl 下载 Mac 端，下载码每次启动都换。
 
+mod app_info;
 mod session;
+mod settings;
 mod token;
 
 use std::{
@@ -13,7 +16,7 @@ use std::{
 };
 
 use axum::{
-    extract::{State, WebSocketUpgrade},
+    extract::{Path, State, WebSocketUpgrade},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -29,7 +32,9 @@ const USAGE: &str = "\
 环境变量:
   MAYPIPED_LISTEN          监听地址，默认 0.0.0.0:8080
   MAYPIPED_DATA            存放令牌的目录，默认 /lzcapp/var
-  LAZYCAT_APP_DEPLOY_UID   只允许这个懒猫用户查看连接命令
+  MAYPIPED_APP_ID          程序的 app_id，用来查它的名称和图标
+  MAYPIPED_CLIENT          Mac 端的安装包，去掉扩展名的文件名就是版本
+  LAZYCAT_APP_DEPLOY_UID   只允许这个懒猫用户打开首页
 ";
 
 const PAGE: &str = include_str!("page.html");
@@ -44,9 +49,12 @@ enum Install {
 struct App {
     token: String,
     owner: Option<String>,
-    command: Vec<String>,
+    program: session::Program,
+    client: Option<PathBuf>,
+    download_code: String,
     install: Mutex<Install>,
     sessions: session::Sessions,
+    settings: settings::Settings,
 }
 
 #[tokio::main]
@@ -75,9 +83,12 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
     let app = Arc::new(App {
         token: token::load_or_create(&data.join("maypipe-token"))?,
         owner: std::env::var("LAZYCAT_APP_DEPLOY_UID").ok().filter(|uid| !uid.is_empty()),
-        command,
+        program: session::Program { command, app_id: std::env::var("MAYPIPED_APP_ID").ok() },
+        client: std::env::var_os("MAYPIPED_CLIENT").map(PathBuf::from),
+        download_code: token::random()?,
         install: Mutex::new(if install.is_some() { Install::Running } else { Install::Done }),
         sessions: Default::default(),
+        settings: settings::Settings::load(data.join("settings.json")),
     });
     if let Some(install) = install {
         tokio::spawn(run_install(app.clone(), install));
@@ -85,7 +96,9 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
 
     let router = Router::new()
         .route("/", get(page))
+        .route("/settings", get(read_settings).put(change_settings))
         .route("/connect", get(connect))
+        .route("/connect/client/{code}", get(download_client))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(app.clone());
     let listener =
@@ -113,18 +126,58 @@ async fn run_install(app: Arc<App>, program: String) {
     *app.install.lock().unwrap() = state;
 }
 
-async fn page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    // 懒猫只给已登录的请求加这个头，没登录时会清掉外面传来的同名头。
+/// 只放行这个应用的主人。懒猫只给已登录的请求加这个头，没登录时会清掉外面传来的同名头。
+fn check_owner(app: &App, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     let user = headers.get("x-hc-user-id").and_then(|user| user.to_str().ok()).unwrap_or_default();
     if user.is_empty() || app.owner.as_deref().is_some_and(|owner| owner != user) {
-        return (StatusCode::FORBIDDEN, "只有这个应用的主人可以查看").into_response();
+        return Err((StatusCode::FORBIDDEN, "只有这个应用的主人可以打开"));
+    }
+    Ok(())
+}
+
+async fn read_settings(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(denied) = check_owner(&app, &headers) {
+        return denied.into_response();
+    }
+    let json = app.settings.current().unwrap_or_else(|| "null".into());
+    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], json).into_response()
+}
+
+async fn change_settings(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    if let Err(denied) = check_owner(&app, &headers) {
+        return denied.into_response();
+    }
+    match app.settings.change(&body) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+async fn download_client(State(app): State<Arc<App>>, Path(code): Path<String>) -> Response {
+    if !token::matches(&app.download_code, &code) {
+        return (StatusCode::UNAUTHORIZED, "下载地址已失效，请刷新页面").into_response();
+    }
+    match app.client.as_ref().and_then(|path| std::fs::read(path).ok()) {
+        Some(data) => ([(header::CONTENT_TYPE, "application/gzip")], data).into_response(),
+        None => (StatusCode::NOT_FOUND, "没有 Mac 端的安装包").into_response(),
+    }
+}
+
+async fn page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(denied) = check_owner(&app, &headers) {
+        return denied.into_response();
     }
     let state = match *app.install.lock().unwrap() {
         Install::Running => "installing",
         Install::Done => "ready",
         Install::Failed => "failed",
     };
-    let html = PAGE.replace("{{state}}", state).replace("{{token}}", &app.token);
+    let client = app.client.as_ref().and_then(|path| path.file_stem()?.to_str()).unwrap_or_default();
+    let html = PAGE
+        .replace("{{state}}", state)
+        .replace("{{token}}", &app.token)
+        .replace("{{client}}", client)
+        .replace("{{code}}", &app.download_code);
     let headers = [(header::CACHE_CONTROL, "no-store"), (header::X_FRAME_OPTIONS, "DENY")];
     (headers, Html(html)).into_response()
 }
@@ -133,7 +186,7 @@ async fn connect(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSo
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let given = text("authorization").and_then(|value| value.strip_prefix("Bearer ")).unwrap_or_default();
     if !token::matches(&app.token, given) {
-        return (StatusCode::UNAUTHORIZED, "令牌不对，请在懒猫里重新打开应用复制连接命令").into_response();
+        return (StatusCode::UNAUTHORIZED, "令牌不对，请在懒猫里重新打开应用").into_response();
     }
     match *app.install.lock().unwrap() {
         Install::Running => {
@@ -150,5 +203,7 @@ async fn connect(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSo
     {
         return (StatusCode::BAD_REQUEST, "压缩方式不对").into_response();
     }
-    upgrade.on_upgrade(move |socket| async move { app.sessions.run(socket, &app.command, &compress).await })
+    upgrade.on_upgrade(move |socket| async move {
+        app.sessions.run(socket, &app.program, &compress, app.settings.subscribe()).await
+    })
 }

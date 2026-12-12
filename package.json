@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "devDependencies": {
+    "@lazycatcloud/sdk": "^0.2.0",
+    "esbuild": "^0.25.0"
+  }
+}

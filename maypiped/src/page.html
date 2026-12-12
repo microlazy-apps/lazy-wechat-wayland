@@ -1,33 +1,264 @@
 <!doctype html>
-<html lang="zh-CN" data-state="{{state}}">
+<html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
 <title>远程微信 Wayland</title>
+<link rel="icon" href="/assets/icon.svg">
 <style>
-  :root { color-scheme: light dark; font: 15px/1.7 -apple-system, "PingFang SC", sans-serif }
-  body { max-width: 40rem; margin: 12vh auto; padding: 0 1.5rem }
-  h1 { font-size: 1.4rem }
-  pre { padding: 1rem; border: 1px solid #8884; border-radius: 8px; white-space: pre-wrap; word-break: break-all }
-  button { font: inherit; padding: .4rem 1.2rem }
-  section { display: none }
-  [data-state=installing] .installing, [data-state=ready] .ready, [data-state=failed] .failed { display: block }
-</style>
-<h1>远程微信 Wayland</h1>
-<section class="installing"><p>正在从腾讯官网下载微信，约 230 MB，完成后本页会自动更新。</p></section>
-<section class="failed"><p>微信下载失败。请检查微服的网络，然后重启这个应用。</p></section>
-<section class="ready">
-  <p>在 Mac 的终端里运行：</p>
-  <pre id="command"></pre>
-  <button id="copy">复制</button>
-  <p>命令里带有访问令牌，拿到它的人能打开你的微信，请不要发给别人。</p>
-</section>
-<script>
-  const command = `maypipe -c zstd=6 https://{{token}}@${location.host}`
-  document.getElementById('command').textContent = command
-  document.getElementById('copy').onclick = async e => {
-    await navigator.clipboard.writeText(command)
-    e.target.textContent = '已复制'
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f4f5f4, #161817);
+    --panel: light-dark(#fff, #1f2221);
+    --line: light-dark(#e3e6e4, #313634);
+    --text: light-dark(#191c1a, #eceeed);
+    --muted: light-dark(#69706c, #98a19c);
+    --accent: light-dark(#0a9f50, #1fbf68);
+    font: 15px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
   }
-  if (document.documentElement.dataset.state === 'installing') setTimeout(() => location.reload(), 5000)
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body {
+    margin: 0; min-height: 100vh; padding: 48px 20px;
+    display: grid; place-items: center; background: var(--page); color: var(--text);
+  }
+  main { width: 100%; max-width: 760px; display: grid; gap: 16px }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 24px }
+  h1 { font-size: 20px; line-height: 1.3; margin: 0 }
+  h2 { font-size: 15px; margin: 0 }
+  p { margin: 0 }
+  .muted { color: var(--muted); font-size: 13px }
+
+  .launch { display: flex; align-items: center; gap: 18px }
+  .launch img { width: 64px; height: 64px; flex: none }
+  .launch > div { flex: 1; min-width: 0 }
+  #status { display: flex; align-items: baseline; gap: 8px; color: var(--muted) }
+  #status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dot, #a5aca8); flex: none }
+  #status[data-kind=busy] { --dot: #e0a100 }
+  #status[data-kind=on] { --dot: var(--accent) }
+  #status[data-kind=error] { --dot: #e5484d; color: var(--text) }
+
+  button { font: inherit; cursor: pointer; border-radius: 10px; border: 1px solid var(--line); background: none; color: inherit; padding: 8px 16px; white-space: nowrap }
+  button.primary { background: var(--accent); border-color: transparent; color: light-dark(#fff, #08170e); font-weight: 600 }
+  button:disabled { opacity: .5; cursor: default }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+
+  #setup { display: grid; gap: 12px }
+  .command { display: flex; gap: 10px; align-items: center }
+  .command code {
+    flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; user-select: all;
+    font: 12px/1.6 ui-monospace, Menlo, monospace; padding: 10px 12px; border-radius: 10px; background: var(--page);
+  }
+
+  .look { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; margin-top: 18px; align-items: center }
+  .options { display: grid; gap: 18px }
+  .option { display: grid; gap: 12px }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+  .option[data-off] .detail { opacity: .4 }
+  .detail { display: grid; gap: 10px }
+  .option + .option { border-top: 1px solid var(--line); padding-top: 18px }
+
+  input[type=checkbox] { appearance: none; width: 40px; height: 24px; margin: 0; border-radius: 12px; background: light-dark(#c9cfcb, #454c48); position: relative; cursor: pointer; transition: background .15s }
+  input[type=checkbox]::after { content: ""; position: absolute; inset: 2px auto 2px 2px; width: 20px; border-radius: 50%; background: #fff; transition: transform .15s }
+  input[type=checkbox]:checked { background: var(--accent) }
+  input[type=checkbox]:checked::after { transform: translateX(16px) }
+  input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent) }
+  output { width: 44px; text-align: right; font-variant-numeric: tabular-nums }
+  .colors { display: flex; gap: 8px; flex-wrap: wrap }
+  .colors input { appearance: none; width: 24px; height: 24px; margin: 0; border-radius: 50%; background: var(--color); cursor: pointer }
+  .colors input:checked { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--color) }
+
+  .preview { border-radius: 12px; background: light-dark(#dfe5e1, #111413); padding: 28px 24px }
+  .window { position: relative; height: 190px; border-radius: 12px; overflow: hidden; background: light-dark(#fff, #2a2e2c); box-shadow: 0 8px 24px #0003; display: grid; grid-template: 26px 1fr / 34% 1fr }
+  .window .bar { grid-column: 1 / -1; display: flex; gap: 6px; align-items: center; padding-left: 12px; border-bottom: 1px solid var(--line) }
+  .window .bar i { width: 9px; height: 9px; border-radius: 50%; background: light-dark(#ccd2ce, #525a55) }
+  .window .list { border-right: 1px solid var(--line); background: repeating-linear-gradient(transparent 0 12px, light-dark(#eef1ef, #353a37) 12px 30px) }
+  .window .frame { position: absolute; inset: 0; border-radius: inherit; pointer-events: none }
+  .window .mark { position: absolute; right: 12px; bottom: 12px; max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 9px; border-radius: 20px; background: #1a1a1f; color: #fff; font-size: 11px; font-weight: 600 }
+  @media (max-width: 640px) { .look { grid-template-columns: 1fr } .launch { flex-wrap: wrap } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+</style>
+
+<main>
+  <section class="launch">
+    <img src="/assets/icon.svg" alt="">
+    <div>
+      <h1>远程微信 Wayland</h1>
+      <p id="status" role="status" data-kind="busy">正在检查…</p>
+    </div>
+    <button id="open" class="primary" disabled>打开微信</button>
+  </section>
+
+  <section id="setup" hidden>
+    <h2>在这台 Mac 上安装显示组件</h2>
+    <p>打开「终端」，粘贴下面这行并按回车。装好后微信会自动打开，以后不用再装。</p>
+    <div class="command"><code id="command"></code><button id="copy">复制</button></div>
+    <p class="muted">约 3 MB，支持 Apple 芯片的 Mac。只能用来显示这个应用里的微信。</p>
+  </section>
+
+  <section>
+    <h2>窗口外观</h2>
+    <p class="muted" id="hint">用来和 Mac 本机的窗口区分，改动立即生效。</p>
+    <div class="look">
+      <form class="options" id="look">
+        <div class="option">
+          <label class="row">彩色边框 <input type="checkbox" name="border"></label>
+          <div class="detail">
+            <div class="colors" role="radiogroup" aria-label="边框颜色"></div>
+            <label class="row">粗细 <input type="range" name="width" min="1" max="12" step="1"><output></output></label>
+          </div>
+        </div>
+        <div class="option">
+          <label class="row">主机名水印 <input type="checkbox" name="watermark"></label>
+          <div class="detail">
+            <label class="row">不透明度 <input type="range" name="opacity" min="10" max="100" step="5"><output></output></label>
+          </div>
+        </div>
+      </form>
+      <div class="preview" aria-hidden="true">
+        <div class="window">
+          <div class="bar"><i></i><i></i><i></i></div><div class="list"></div><div></div>
+          <div class="frame"></div><div class="mark"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+  const state = '{{state}}', token = '{{token}}', client = '{{client}}', code = '{{code}}'
+  const $ = selector => document.querySelector(selector)
+
+  // ---- 打开微信：懒猫客户端在本机带了一个插件，能替网页启动程序
+
+  let openWhenInstalled = false
+
+  function show(kind, text, button = true) {
+    $('#status').dataset.kind = kind
+    $('#status').textContent = text
+    $('#open').disabled = !button
+  }
+
+  let device
+  async function plugin(path, query, options) {
+    if (!device) {
+      const { lzcAPIGateway } = await import('/assets/sdk.js')
+      device = await new lzcAPIGateway('/_lzc/runtime/grpc/').currentDeviceURL()
+    }
+    const params = new URLSearchParams({ s: location.hostname, ...query })
+    return fetch(`${device.origin}/s/cde/${path}?${params}`, { cache: 'no-store', ...options })
+  }
+
+  const isRunning = async () => (await (await plugin('running')).text()).trim() === 'true'
+  const isInstalled = async () => ((await (await plugin('catlink/versions')).json()) ?? []).includes(client)
+
+  async function open() {
+    show('busy', '正在打开…', false)
+    try {
+      if (await isRunning()) return show('on', '微信已经打开', false)
+      if (!await isInstalled()) return askToInstall()
+      $('#setup').hidden = true
+      const response = await plugin('attach', { v: client }, { method: 'POST', body: `token=${token}\n` })
+      if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`)
+      show('on', '微信已经打开', false)
+    } catch (error) {
+      console.error(error)
+      show('error', '打不开。请在 Mac 上用懒猫客户端打开这个应用。')
+    }
+  }
+
+  function askToInstall() {
+    const dir = `"$HOME/Library/Application Support/catlink/${client}"`
+    $('#command').textContent =
+      `mkdir -p ${dir} && curl -fsSL ${location.origin}/connect/client/${code} | tar -xz -C ${dir}`
+    $('#setup').hidden = false
+    openWhenInstalled = true
+    show('busy', '第一次使用，需要先安装显示组件', false)
+  }
+
+  async function refresh() {
+    if (openWhenInstalled) {
+      if (!await isInstalled()) return
+      openWhenInstalled = false
+      return open()
+    }
+    if ($('#status').dataset.kind === 'on' && !await isRunning()) show('off', '微信没有打开')
+  }
+
+  $('#open').onclick = open
+  $('#copy').onclick = async () => {
+    await navigator.clipboard.writeText($('#command').textContent)
+    $('#copy').textContent = '已复制'
+    setTimeout(() => $('#copy').textContent = '复制', 1500)
+  }
+
+  if (state === 'ready') {
+    open()
+    setInterval(() => refresh().catch(console.error), 2000)
+  } else if (state === 'installing') {
+    show('busy', '正在从腾讯官网下载微信，约 230 MB，完成后自动打开', false)
+    setTimeout(() => location.reload(), 3000)
+  } else {
+    show('error', '微信下载失败。请检查微服的网络，然后重启这个应用。', false)
+  }
+
+  // ---- 窗口外观
+
+  const COLORS = {
+    粉色: '#ff2d9b', 红色: '#ff2d2d', 橙色: '#ff8a00', 黄色: '#ffd60a',
+    绿色: '#1ed760', 青色: '#00d5ff', 蓝色: '#1677ff', 紫色: '#a855ff',
+  }
+  const form = $('#look')
+  for (const [name, color] of Object.entries(COLORS)) {
+    const input = Object.assign(document.createElement('input'), { type: 'radio', name: 'color', value: color, title: name })
+    input.style.setProperty('--color', color)
+    input.ariaLabel = name
+    $('.colors').append(input)
+  }
+
+  function fill({ border, watermark }) {
+    form.border.checked = border.enabled
+    form.color.value = border.color
+    form.width.value = border.width
+    form.watermark.checked = watermark.enabled
+    form.opacity.value = watermark.opacity * 100
+    preview()
+  }
+
+  const read = () => ({
+    border: { enabled: form.border.checked, color: form.color.value || COLORS.粉色, width: +form.width.value },
+    watermark: { enabled: form.watermark.checked, opacity: form.opacity.value / 100 },
+  })
+
+  function preview() {
+    const { border, watermark } = read()
+    $('.frame').style.border = border.enabled ? `${border.width}px solid ${border.color}` : ''
+    $('.mark').hidden = !watermark.enabled
+    $('.mark').style.opacity = watermark.opacity
+    $('.mark').textContent = location.hostname
+    form.width.nextElementSibling.textContent = `${border.width} pt`
+    form.opacity.nextElementSibling.textContent = `${form.opacity.value}%`
+    for (const name of ['border', 'watermark']) {
+      form[name].closest('.option').toggleAttribute('data-off', !form[name].checked)
+    }
+  }
+
+  async function save() {
+    const response = await fetch('/settings', { method: 'PUT', body: JSON.stringify(read()) }).catch(() => null)
+    $('#hint').textContent = response?.ok ? '已保存，打开着的微信窗口也已更新。' : '没有保存成功，请刷新页面再试。'
+  }
+
+  let saving
+  form.oninput = () => {
+    preview()
+    clearTimeout(saving)
+    saving = setTimeout(save, 200)
+  }
+
+  const saved = await fetch('/settings').then(response => response.json()).catch(() => null)
+  if (!saved) $('#hint').textContent = '用来和 Mac 本机的窗口区分。在这里改过之前，以 Mac 上的配置文件为准。'
+  fill(saved ?? {
+    border: { enabled: false, color: COLORS.粉色, width: 3 },
+    watermark: { enabled: false, opacity: 0.6 },
+  })
 </script>
 </html>

@@ -1,4 +1,6 @@
 *.lpk
 /image/maypiped
+/image/client/
+/content/
+node_modules/
 .lzc-cli*
-/image/lzc-build-image-context.tar

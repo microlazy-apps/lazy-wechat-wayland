@@ -14,12 +14,17 @@ pub fn load_or_create(path: &Path) -> io::Result<String> {
             return Ok(token.to_owned());
         }
     }
-    let mut random = [0; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let token = random()?;
     let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     file.write_all(token.as_bytes())?;
     Ok(token)
+}
+
+/// 64 位十六进制数字。
+pub fn random() -> io::Result<String> {
+    let mut random = [0; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// 耗时与内容无关，不让人靠响应时间逐位猜出令牌。

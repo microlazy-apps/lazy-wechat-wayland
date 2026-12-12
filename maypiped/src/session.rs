@@ -4,19 +4,22 @@ use std::{
     io,
     process::{ExitStatus, Stdio},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_channel::mpsc;
 use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
 use tokio::{
     net::UnixListener,
     process::{Child, Command},
-    sync::oneshot,
+    sync::{oneshot, watch},
     time::{interval, timeout},
 };
 use tunnel::Local;
+
+use crate::app_info;
 
 const WAYPIPE: &str = "/tmp/maypiped-waypipe";
 const IBUS: &str = "/tmp/maypiped-ibus";
@@ -38,6 +41,14 @@ pub struct Sessions {
     running: tokio::sync::Mutex<()>,
 }
 
+pub struct Program {
+    pub command: Vec<String>,
+    pub app_id: Option<String>,
+}
+
+type Appearance = watch::Receiver<Option<String>>;
+
+#[derive(Debug)]
 enum End {
     Exited(io::Result<ExitStatus>),
     Replaced,
@@ -45,11 +56,11 @@ enum End {
 }
 
 impl Sessions {
-    pub async fn run(&self, socket: WebSocket, command: &[String], compress: &str) {
+    pub async fn run(&self, socket: WebSocket, program: &Program, compress: &str, appearance: Appearance) {
         let (keep, replaced) = oneshot::channel();
         *self.current.lock().unwrap() = Some(keep);
         let _running = self.running.lock().await;
-        if let Err(err) = run(socket, command, compress, replaced).await {
+        if let Err(err) = run(socket, program, compress, appearance, replaced).await {
             eprintln!("maypiped: 连接失败: {err}");
         }
     }
@@ -61,14 +72,18 @@ impl Sessions {
 }
 
 async fn run(
-    socket: WebSocket,
-    command: &[String],
+    mut socket: WebSocket,
+    program: &Program,
     compress: &str,
+    mut appearance: Appearance,
     mut replaced: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     // 排队期间又来了更新的连接。
     if !matches!(replaced.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Ok(());
+    }
+    if greet(&mut socket, program, &mut appearance).await.is_err() {
+        return Ok(()); // 对方已经断开
     }
     // 顺序与 maypipe 里的 `forward` 一致。
     let listeners = vec![listen(WAYPIPE)?, listen(IBUS)?];
@@ -78,7 +93,7 @@ async fn run(
     std::fs::write(IBUS_ADDRESS_FILE, address)?;
     let mut child = Command::new("waypipe")
         .args(["-c", compress, "-s", WAYPIPE, "server", "--"])
-        .args(command)
+        .args(&program.command)
         // 优先用 Wayland 协议输入；微信自带的 Qt 较老，只能用 IBus，由 Mac 上的 maypipe 应答。
         .env("GTK_IM_MODULE", "wayland:ibus")
         .env("QT_IM_MODULES", "wayland;ibus")
@@ -89,6 +104,7 @@ async fn run(
         .process_group(0)
         .spawn()?;
 
+    let started = Instant::now();
     let (mut sink, stream) = socket.split();
     let (to_peer, mut queue) = mpsc::channel(1);
     let incoming = Box::pin(futures_util::stream::unfold(stream, |mut stream| async {
@@ -108,6 +124,10 @@ async fn run(
                     Some(data) => Message::Binary(data),
                     None => return,
                 },
+                Ok(()) = appearance.changed() => match appearance_notice(&mut appearance) {
+                    Some(notice) => notice,
+                    None => continue,
+                },
                 _ = ping.tick() => Message::Ping(Default::default()),
             };
             if !matches!(timeout(LOST, sink.send(message)).await, Ok(Ok(()))) {
@@ -122,6 +142,7 @@ async fn run(
         _ = tunnel::run(incoming, to_peer, Local::Accept(listeners)) => End::Disconnected,
         _ = send => End::Disconnected,
     };
+    eprintln!("maypiped: 会话结束: {end:?}，持续 {} 秒", started.elapsed().as_secs());
     let (code, reason) = match end {
         End::Exited(Ok(status)) if status.success() => (CLOSE_NORMAL, "程序已退出".to_owned()),
         End::Exited(Ok(status)) => (CLOSE_FAILED, format!("程序异常退出: {status}")),
@@ -133,6 +154,29 @@ async fn run(
     let _ = timeout(Duration::from_secs(2), sink.send(close)).await;
     stop(&mut child).await;
     Ok(())
+}
+
+/// 启动程序前先告诉 maypipe 它的名称、图标和窗口外观，窗口一出现就是对的。格式见 maypipe 的 `Notice`。
+async fn greet(
+    socket: &mut WebSocket,
+    program: &Program,
+    appearance: &mut Appearance,
+) -> Result<(), axum::Error> {
+    if let Some(app_id) = &program.app_id {
+        let notice = json!({ "app_info": { "app_id": app_id } }).to_string();
+        socket.send(Message::Text(notice.into())).await?;
+        socket.send(Message::Binary(app_info::load(app_id).await.into())).await?;
+    }
+    if let Some(notice) = appearance_notice(appearance) {
+        socket.send(notice).await?;
+    }
+    Ok(())
+}
+
+/// 用户还没改过外观时没有。
+fn appearance_notice(appearance: &mut Appearance) -> Option<Message> {
+    let current = appearance.borrow_and_update();
+    current.as_ref().map(|json| Message::Text(format!(r#"{{"appearance":{json}}}"#).into()))
 }
 
 fn listen(path: &str) -> io::Result<UnixListener> {
