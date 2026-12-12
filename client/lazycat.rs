@@ -60,9 +60,9 @@ fn is_our_app(host: &str) -> bool {
     !device.is_empty() && device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// 微信主程序是 wechat，小程序和内置浏览器是 WeChatAppEx。
+/// 微信主程序是 wechat，小程序和内置浏览器是 com.tencent.wechatappex。
 fn is_wechat(app_id: &str) -> bool {
-    app_id.to_ascii_lowercase().starts_with("wechat")
+    matches!(app_id, "wechat" | "com.tencent.wechatappex")
 }
 
 /// 显示进程遇到别的程序就退出。
@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn only_wechat_is_shown() {
-        assert!(is_wechat("wechat") && is_wechat("WeChatAppEx"));
-        assert!(!is_wechat("") && !is_wechat("foot") && !is_wechat("org.wechat"));
+        assert!(is_wechat("wechat") && is_wechat("com.tencent.wechatappex"));
+        assert!(!is_wechat("") && !is_wechat("foot") && !is_wechat("wechat.foot"));
     }
 }

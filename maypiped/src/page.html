@@ -185,6 +185,15 @@
     if ($('#status').dataset.kind === 'on' && !await isRunning()) show('off', '微信没有打开')
   }
 
+  // 等上一次查完再查下一次，否则安装好的那一刻可能启动两次。
+  async function poll() {
+    await open()
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, 2000))
+      await refresh().catch(console.error)
+    }
+  }
+
   $('#open').onclick = open
   $('#copy').onclick = async () => {
     await navigator.clipboard.writeText($('#command').textContent)
@@ -193,8 +202,7 @@
   }
 
   if (state === 'ready') {
-    open()
-    setInterval(() => refresh().catch(console.error), 2000)
+    poll()
   } else if (state === 'installing') {
     show('busy', '正在从腾讯官网下载微信，约 230 MB，完成后自动打开', false)
     setTimeout(() => location.reload(), 3000)

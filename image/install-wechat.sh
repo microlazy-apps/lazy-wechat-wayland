@@ -6,8 +6,9 @@ app=/lzcapp/var/app
 deb=/lzcapp/cache/wechat/wechat.deb
 [ -x "$app/wechat/opt/wechat/wechat" ] && exit
 
+# 上次没装完的不接着用：官网可能已经换了新版，拼起来是坏的。
+rm -rf "$deb" "$app/unpacking"
 curl --fail --location --silent --show-error --retry 5 --retry-all-errors --continue-at - --output "$deb" "$url"
-rm -rf "$app/unpacking"
 dpkg-deb -x "$deb" "$app/unpacking"
 
 # 容器里不能再建沙箱，微信的内置浏览器要关掉沙箱才能启动。

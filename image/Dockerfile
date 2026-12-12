@@ -4,4 +4,6 @@ FROM maypipe/wechat-base:1
 COPY wechat.desktop /usr/share/applications/
 COPY client/ /usr/local/share/maypipe/
 COPY maypiped entrypoint.sh install-wechat.sh start-wechat.sh /usr/local/bin/
+# 微信自带的 Qt 找不到这个程序就不启用 IBus。真正的服务由 Mac 上的 maypipe 提供，这里只占个位。
+RUN ln -s /bin/true /usr/local/bin/ibus-daemon
 ENTRYPOINT ["tini", "--", "entrypoint.sh"]

@@ -9,13 +9,13 @@ use std::{
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_channel::mpsc;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::json;
 use tokio::{
     net::UnixListener,
     process::{Child, Command},
     sync::{oneshot, watch},
-    time::{interval, timeout},
+    time::{interval, sleep, timeout},
 };
 use tunnel::Local;
 
@@ -36,8 +36,8 @@ const CLOSE_FAILED: u16 = 4000;
 /// 同一份数据不能同时跑两个程序，所以新连接会取代旧连接。
 #[derive(Default)]
 pub struct Sessions {
-    /// 丢掉它，当前的连接就会结束。
-    current: Mutex<Option<oneshot::Sender<()>>>,
+    /// 用它结束当前的连接，内容是告诉用户的原因。
+    current: Mutex<Option<oneshot::Sender<&'static str>>>,
     running: tokio::sync::Mutex<()>,
 }
 
@@ -51,23 +51,30 @@ type Appearance = watch::Receiver<Option<String>>;
 #[derive(Debug)]
 enum End {
     Exited(io::Result<ExitStatus>),
-    Replaced,
+    Stopped(&'static str),
     Disconnected,
 }
 
 impl Sessions {
     pub async fn run(&self, socket: WebSocket, program: &Program, compress: &str, appearance: Appearance) {
-        let (keep, replaced) = oneshot::channel();
-        *self.current.lock().unwrap() = Some(keep);
+        let (stop, stopped) = oneshot::channel();
+        self.replace(Some(stop), "已在别处打开");
         let _running = self.running.lock().await;
-        if let Err(err) = run(socket, program, compress, appearance, replaced).await {
+        if let Err(err) = run(socket, program, compress, appearance, stopped).await {
             eprintln!("maypiped: 连接失败: {err}");
         }
     }
 
     pub async fn stop(&self) {
-        self.current.lock().unwrap().take();
+        self.replace(None, "微服上的应用已停止");
         let _ = self.running.lock().await;
+    }
+
+    fn replace(&self, new: Option<oneshot::Sender<&'static str>>, reason: &'static str) {
+        let old = std::mem::replace(&mut *self.current.lock().unwrap(), new);
+        if let Some(old) = old {
+            let _ = old.send(reason); // 那个连接可能已经自己结束了
+        }
     }
 }
 
@@ -76,13 +83,14 @@ async fn run(
     program: &Program,
     compress: &str,
     mut appearance: Appearance,
-    mut replaced: oneshot::Receiver<()>,
+    mut stopped: oneshot::Receiver<&'static str>,
 ) -> io::Result<()> {
     // 排队期间又来了更新的连接。
-    if !matches!(replaced.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+    if let Ok(reason) = stopped.try_recv() {
+        close(&mut socket, CLOSE_FAILED, reason.into()).await;
         return Ok(());
     }
-    if greet(&mut socket, program, &mut appearance).await.is_err() {
+    if !matches!(timeout(LOST, greet(&mut socket, program, &mut appearance)).await, Ok(Ok(()))) {
         return Ok(()); // 对方已经断开
     }
     // 顺序与 maypipe 里的 `forward` 一致。
@@ -104,6 +112,7 @@ async fn run(
         .process_group(0)
         .spawn()?;
 
+    let group = child.id().expect("刚启动，还没等过它") as i32;
     let started = Instant::now();
     let (mut sink, stream) = socket.split();
     let (to_peer, mut queue) = mpsc::channel(1);
@@ -138,7 +147,7 @@ async fn run(
 
     let end = tokio::select! {
         status = child.wait() => End::Exited(status),
-        _ = &mut replaced => End::Replaced,
+        Ok(reason) = &mut stopped => End::Stopped(reason),
         _ = tunnel::run(incoming, to_peer, Local::Accept(listeners)) => End::Disconnected,
         _ = send => End::Disconnected,
     };
@@ -147,13 +156,17 @@ async fn run(
         End::Exited(Ok(status)) if status.success() => (CLOSE_NORMAL, "程序已退出".to_owned()),
         End::Exited(Ok(status)) => (CLOSE_FAILED, format!("程序异常退出: {status}")),
         End::Exited(Err(err)) => (CLOSE_FAILED, format!("程序异常退出: {err}")),
-        End::Replaced => (CLOSE_FAILED, "已在别处打开".to_owned()),
+        End::Stopped(reason) => (CLOSE_FAILED, reason.to_owned()),
         End::Disconnected => (CLOSE_NORMAL, String::new()),
     };
-    let close = Message::Close(Some(CloseFrame { code, reason: reason.into() }));
-    let _ = timeout(Duration::from_secs(2), sink.send(close)).await;
-    stop(&mut child).await;
+    close(&mut sink, code, reason).await;
+    stop(&mut child, group).await;
     Ok(())
+}
+
+async fn close(sink: &mut (impl Sink<Message> + Unpin), code: u16, reason: String) {
+    let message = Message::Close(Some(CloseFrame { code, reason: reason.into() }));
+    let _ = timeout(Duration::from_secs(2), sink.send(message)).await;
 }
 
 /// 启动程序前先告诉 maypipe 它的名称、图标和窗口外观，窗口一出现就是对的。格式见 maypipe 的 `Notice`。
@@ -185,11 +198,42 @@ fn listen(path: &str) -> io::Result<UnixListener> {
 }
 
 /// 先请整组进程退出，超时再强制结束。
-async fn stop(child: &mut Child) {
-    let Some(pid) = child.id() else { return };
-    unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
-    if timeout(EXIT_GRACE, child.wait()).await.is_err() {
-        unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+///
+/// waypipe 往往最先退出，这时微信可能还在保存数据，所以要等到整组都退出，才能启动下一个。
+async fn stop(child: &mut Child, group: i32) {
+    let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
+    let all_exited = async {
         let _ = child.wait().await;
+        while signal(0) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    signal(libc::SIGTERM);
+    if timeout(EXIT_GRACE, all_exited).await.is_err() {
+        signal(libc::SIGKILL);
+        let _ = child.wait().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_waits_for_the_whole_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, saved) = (dir.path().join("ready"), dir.path().join("saved"));
+        // 组长立刻退出，留下的进程收到信号后还要一会儿才保存完。
+        let script =
+            r#"(trap 'sleep 0.5; touch "$1"; exit' TERM; touch "$0"; while :; do sleep 0.05; done) &"#;
+        let mut child =
+            Command::new("sh").args(["-c", script]).args([&ready, &saved]).process_group(0).spawn().unwrap();
+        let group = child.id().unwrap() as i32;
+        child.wait().await.unwrap();
+        while !ready.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        stop(&mut child, group).await;
+        assert!(saved.exists());
     }
 }
