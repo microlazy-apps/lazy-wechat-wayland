@@ -1,0 +1,17 @@
+[package]
+name = "maypiped"
+version = "0.1.0"
+edition = "2021"
+description = "Serves one Wayland program to maypipe over WebSocket"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+bytes = "1"
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time"] }
+tunnel = { path = "../tunnel" }
+
+[dev-dependencies]
+tempfile = "3"

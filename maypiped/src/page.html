@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN" data-state="{{state}}">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>远程微信 Wayland</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.7 -apple-system, "PingFang SC", sans-serif }
+  body { max-width: 40rem; margin: 12vh auto; padding: 0 1.5rem }
+  h1 { font-size: 1.4rem }
+  pre { padding: 1rem; border: 1px solid #8884; border-radius: 8px; white-space: pre-wrap; word-break: break-all }
+  button { font: inherit; padding: .4rem 1.2rem }
+  section { display: none }
+  [data-state=installing] .installing, [data-state=ready] .ready, [data-state=failed] .failed { display: block }
+</style>
+<h1>远程微信 Wayland</h1>
+<section class="installing"><p>正在从腾讯官网下载微信，约 230 MB，完成后本页会自动更新。</p></section>
+<section class="failed"><p>微信下载失败。请检查微服的网络，然后重启这个应用。</p></section>
+<section class="ready">
+  <p>在 Mac 的终端里运行：</p>
+  <pre id="command"></pre>
+  <button id="copy">复制</button>
+  <p>命令里带有访问令牌，拿到它的人能打开你的微信，请不要发给别人。</p>
+</section>
+<script>
+  const command = `maypipe -c zstd=6 https://{{token}}@${location.host}`
+  document.getElementById('command').textContent = command
+  document.getElementById('copy').onclick = async e => {
+    await navigator.clipboard.writeText(command)
+    e.target.textContent = '已复制'
+  }
+  if (document.documentElement.dataset.state === 'installing') setTimeout(() => location.reload(), 5000)
+</script>
+</html>
