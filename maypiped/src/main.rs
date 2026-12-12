@@ -9,6 +9,7 @@ mod app_info;
 mod session;
 mod settings;
 mod token;
+mod tray;
 
 use std::{
     path::PathBuf,
@@ -199,7 +200,8 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         Install::Done => "ready",
         Install::Failed => "failed",
     };
-    let signature = app.client.as_ref().and_then(|path| std::fs::read_to_string(path.with_extension("sig")).ok());
+    let signature =
+        app.client.as_ref().and_then(|path| std::fs::read_to_string(path.with_extension("sig")).ok());
     let html = PAGE
         .replace("{{state}}", state)
         .replace("{{token}}", &app.token)

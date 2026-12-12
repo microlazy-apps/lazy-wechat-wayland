@@ -13,7 +13,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlert, NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::NSString;
 
-use crate::display;
+use crate::{display, tray};
 
 #[path = "update.rs"]
 mod update;
@@ -24,8 +24,8 @@ const DOMAIN: &str = ".heiyu.space";
 
 /// 把懒猫客户端给的参数换成 maypipe 的参数，并让程序用上一起打包的库。
 pub fn prepare(args: Vec<OsString>) -> Result<Vec<OsString>, String> {
-    if args.first().is_some_and(|arg| arg == display::SUBCOMMAND) {
-        return Ok(args); // 环境变量已经从主进程继承
+    if args.first().is_some_and(|arg| arg == display::SUBCOMMAND || arg == tray::SUBCOMMAND) {
+        return Ok(args); // 由主进程启动，环境变量已经继承
     }
     // 插件启动程序时设置，指向一个目录，里面的 catlink.conf 是网页给的配置。
     let conf_dir = std::env::var_os("CATLINK_CONF_DIR").ok_or("请在懒猫客户端里打开「远程微信 Wayland」")?;
@@ -66,7 +66,7 @@ fn connect_args(host: &str, conf: &str) -> Result<Vec<OsString>, String> {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("懒猫客户端给的令牌不对".into());
     }
-    Ok(vec!["-c".into(), "zstd=6".into(), format!("https://{token}@{host}").into()])
+    Ok(vec!["--tray".into(), "-c".into(), "zstd=6".into(), format!("https://{token}@{host}").into()])
 }
 
 fn is_our_app(host: &str) -> bool {
@@ -112,7 +112,7 @@ mod tests {
         let args = |host: &str, conf| connect_args(our_host(&["-s".into(), host.into()])?, conf);
         assert_eq!(
             args("wechat-wayland.box.heiyu.space", "token=abc123\n").unwrap(),
-            ["-c", "zstd=6", "https://abc123@wechat-wayland.box.heiyu.space"]
+            ["--tray", "-c", "zstd=6", "https://abc123@wechat-wayland.box.heiyu.space"]
         );
         for host in [
             "",

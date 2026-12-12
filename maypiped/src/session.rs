@@ -2,6 +2,7 @@
 
 use std::{
     io,
+    path::Path,
     process::{ExitStatus, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
@@ -19,11 +20,14 @@ use tokio::{
 };
 use tunnel::Local;
 
-use crate::app_info;
+use crate::{app_info, tray};
 
 const WAYPIPE: &str = "/tmp/maypiped-waypipe";
 const IBUS: &str = "/tmp/maypiped-ibus";
 const IBUS_ADDRESS_FILE: &str = "/tmp/maypiped-ibus-address";
+const TRAY: &str = "/tmp/maypiped-tray";
+/// 程序把它的会话总线地址写到这里，没有总线的程序不写。
+const BUS_ADDRESS_FILE: &str = "/tmp/maypiped-bus-address";
 const PING: Duration = Duration::from_secs(20);
 /// 这么久收不到任何消息（包括 ping 的回应），就当对方已经断开。
 const LOST: Duration = Duration::from_secs(60);
@@ -94,7 +98,8 @@ async fn run(
         return Ok(()); // 对方已经断开
     }
     // 顺序与 maypipe 里的 `forward` 一致。
-    let listeners = vec![listen(WAYPIPE)?, listen(IBUS)?];
+    let listeners = vec![listen(WAYPIPE)?, listen(IBUS)?, listen(TRAY)?];
+    let _ = std::fs::remove_file(BUS_ADDRESS_FILE); // 上一次的总线已经不在了
     let ibus = format!("unix:path={IBUS}");
     // Qt 只认地址文件，并检查其中的进程是否还在。
     let address = format!("IBUS_ADDRESS={ibus}\nIBUS_DAEMON_PID={}\n", std::process::id());
@@ -108,6 +113,7 @@ async fn run(
         .env("QT_IM_MODULE", "ibus")
         .env("IBUS_ADDRESS", ibus)
         .env("IBUS_ADDRESS_FILE", IBUS_ADDRESS_FILE)
+        .env("MAYPIPED_BUS_ADDRESS_FILE", BUS_ADDRESS_FILE)
         .stdin(Stdio::null())
         .process_group(0)
         .spawn()?;
@@ -145,7 +151,16 @@ async fn run(
         }
     };
 
+    // 没有托盘也能用，所以它断开了不影响别的。
+    let tray = async {
+        if let Err(err) = tray::forward(Path::new(BUS_ADDRESS_FILE), Path::new(TRAY)).await {
+            eprintln!("maypiped: 托盘连不上: {err}");
+        }
+        std::future::pending::<()>().await
+    };
+
     let end = tokio::select! {
+        _ = tray => unreachable!("一直等着"),
         status = child.wait() => End::Exited(status),
         Ok(reason) = &mut stopped => End::Stopped(reason),
         _ = tunnel::run(incoming, to_peer, Local::Accept(listeners)) => End::Disconnected,
