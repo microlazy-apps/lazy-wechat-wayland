@@ -1,19 +1,21 @@
 package: community.maypipe.wechat
 version: "0.1.0"
 name: 远程微信 Wayland
-description: 在微服上运行微信，用 maypipe 在 Mac 上显示成原生窗口
+description: 在微服上运行微信，在 Mac 上显示成原生窗口。需要 Apple 芯片的 Mac，首次使用要按页面提示安装约 3 MB 的显示组件
 min_os_version: v1.5.0
 unsupported_platforms:
   - android
   - ios
   - tvos
+  - windows
+  - linux
 locales:
   zh:
     name: 远程微信 Wayland
-    description: 在微服上运行微信，用 maypipe 在 Mac 上显示成原生窗口
+    description: 在微服上运行微信，在 Mac 上显示成原生窗口。需要 Apple 芯片的 Mac，首次使用要按页面提示安装约 3 MB 的显示组件
   en:
     name: Remote WeChat Wayland
-    description: Runs WeChat on the box and shows it as native Mac windows through maypipe
+    description: Runs WeChat on the box and shows it as native Mac windows. Needs an Apple silicon Mac; the first launch asks you to install a 3 MB display helper
 permissions:
   required:
     - net.internet
