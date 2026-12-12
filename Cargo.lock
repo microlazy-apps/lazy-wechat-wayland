@@ -633,6 +633,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "maypipe-web"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "maypiped"
 version = "0.1.0"
 dependencies = [

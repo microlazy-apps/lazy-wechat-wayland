@@ -9,16 +9,15 @@ use std::{
 };
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use futures_channel::mpsc;
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::json;
 use tokio::{
     net::UnixListener,
     process::{Child, Command},
-    sync::{oneshot, watch},
-    time::{interval, sleep, timeout},
+    sync::{mpsc, oneshot, watch},
+    time::{interval, sleep, sleep_until, timeout},
 };
-use tunnel::Local;
+use tunnel::{Local, Tunnel};
 
 use crate::{app_info, tray};
 
@@ -28,9 +27,11 @@ const IBUS_ADDRESS_FILE: &str = "/tmp/maypiped-ibus-address";
 const TRAY: &str = "/tmp/maypiped-tray";
 /// 程序把它的会话总线地址写到这里，没有总线的程序不写。
 const BUS_ADDRESS_FILE: &str = "/tmp/maypiped-bus-address";
-const PING: Duration = Duration::from_secs(20);
+const PING: Duration = Duration::from_secs(5);
 /// 这么久收不到任何消息（包括 ping 的回应），就当对方已经断开。
-const LOST: Duration = Duration::from_secs(60);
+const LOST: Duration = Duration::from_secs(15);
+/// 断线后程序留这么久，等对方重连。合上电脑过一夜也接得回来。
+const KEEP: Duration = Duration::from_secs(12 * 60 * 60);
 const EXIT_GRACE: Duration = Duration::from_secs(8);
 
 /// 正常关闭；其他关闭码表示出了问题，原因写在消息里。
@@ -40,9 +41,16 @@ const CLOSE_FAILED: u16 = 4000;
 /// 同一份数据不能同时跑两个程序，所以新连接会取代旧连接。
 #[derive(Default)]
 pub struct Sessions {
-    /// 用它结束当前的连接，内容是告诉用户的原因。
-    current: Mutex<Option<oneshot::Sender<&'static str>>>,
+    current: Mutex<Option<Current>>,
     running: tokio::sync::Mutex<()>,
+}
+
+struct Current {
+    id: String,
+    /// 用它结束会话，内容是告诉用户的原因。
+    stop: oneshot::Sender<&'static str>,
+    /// 断线重连后，把新的连接交给会话。
+    reconnect: mpsc::Sender<WebSocket>,
 }
 
 pub struct Program {
@@ -56,18 +64,51 @@ type Appearance = watch::Receiver<Option<String>>;
 enum End {
     Exited(io::Result<ExitStatus>),
     Stopped(&'static str),
-    /// 内容是原因，只写进日志
-    Disconnected(String),
+    /// 对方主动离开
+    Left,
+    /// 断线后一直没有重连
+    Expired,
+    /// 转发出错，重连也没用
+    Broken(String),
+}
+
+/// 一条连接停下来的原因
+enum Closed {
+    Left,
+    Expired,
+    Lost(String),
+    Broken(String),
+}
+
+impl From<String> for Closed {
+    fn from(reason: String) -> Self {
+        Self::Broken(reason)
+    }
 }
 
 impl Sessions {
-    pub async fn run(&self, socket: WebSocket, program: &Program, compress: &str, appearance: Appearance) {
+    pub async fn run(
+        &self,
+        socket: WebSocket,
+        id: String,
+        program: &Program,
+        compress: &str,
+        appearance: Appearance,
+    ) {
         let (stop, stopped) = oneshot::channel();
-        self.replace(Some(stop), "已在别处打开");
+        let (reconnect, reconnected) = mpsc::channel(1);
+        self.replace(Some(Current { id, stop, reconnect }), "已在别处打开");
         let _running = self.running.lock().await;
-        if let Err(err) = run(socket, program, compress, appearance, stopped).await {
+        if let Err(err) = run(socket, reconnected, program, compress, appearance, stopped).await {
             eprintln!("maypiped: 连接失败: {err}");
         }
+    }
+
+    /// 还在的会话，重连时用；已经结束的返回 `None`。
+    pub fn find(&self, id: &str) -> Option<mpsc::Sender<WebSocket>> {
+        let current = self.current.lock().unwrap();
+        let current = current.as_ref().filter(|current| current.id == id)?;
+        (!current.reconnect.is_closed()).then(|| current.reconnect.clone())
     }
 
     pub async fn stop(&self) {
@@ -75,16 +116,17 @@ impl Sessions {
         let _ = self.running.lock().await;
     }
 
-    fn replace(&self, new: Option<oneshot::Sender<&'static str>>, reason: &'static str) {
+    fn replace(&self, new: Option<Current>, reason: &'static str) {
         let old = std::mem::replace(&mut *self.current.lock().unwrap(), new);
         if let Some(old) = old {
-            let _ = old.send(reason); // 那个连接可能已经自己结束了
+            let _ = old.stop.send(reason); // 那个会话可能已经自己结束了
         }
     }
 }
 
 async fn run(
     mut socket: WebSocket,
+    mut reconnected: mpsc::Receiver<WebSocket>,
     program: &Program,
     compress: &str,
     mut appearance: Appearance,
@@ -121,20 +163,84 @@ async fn run(
 
     let group = child.id().expect("刚启动，还没等过它") as i32;
     let started = Instant::now();
+    // 没有托盘也能用，所以它断开了不影响别的。
+    let tray = async {
+        if let Err(err) = tray::forward(Path::new(BUS_ADDRESS_FILE), Path::new(TRAY)).await {
+            eprintln!("maypiped: 托盘连不上: {err}");
+        }
+        std::future::pending::<()>().await
+    };
+    let mut tray = std::pin::pin!(tray);
+
+    let mut tunnel = Tunnel::new(Local::Accept(listeners));
+    let mut socket = Some(socket);
+    let mut deadline = tokio::time::Instant::now();
+    let end = loop {
+        let transfer = async {
+            match &mut socket {
+                Some(socket) => transfer(&mut tunnel, socket, &mut appearance).await,
+                None => {
+                    sleep_until(deadline).await;
+                    Closed::Expired
+                }
+            }
+        };
+        let closed = tokio::select! {
+            _ = &mut tray => unreachable!("一直等着"),
+            status = child.wait() => break End::Exited(status),
+            Ok(reason) = &mut stopped => break End::Stopped(reason),
+            closed = transfer => closed,
+            Some(new) = reconnected.recv() => {
+                eprintln!("maypiped: 重新连上了");
+                socket = Some(new);
+                continue;
+            }
+        };
+        match closed {
+            Closed::Left => break End::Left,
+            Closed::Expired => break End::Expired,
+            Closed::Broken(reason) => break End::Broken(reason),
+            Closed::Lost(reason) => {
+                eprintln!("maypiped: 断线，等待重连: {reason}");
+                socket = None;
+                deadline = tokio::time::Instant::now() + KEEP;
+            }
+        }
+    };
+    eprintln!("maypiped: 会话结束: {end:?}，持续 {} 秒", started.elapsed().as_secs());
+    let (code, reason) = match end {
+        End::Exited(Ok(status)) if status.success() => (CLOSE_NORMAL, "程序已退出".to_owned()),
+        End::Exited(Ok(status)) => (CLOSE_FAILED, format!("程序异常退出: {status}")),
+        End::Exited(Err(err)) => (CLOSE_FAILED, format!("程序异常退出: {err}")),
+        End::Stopped(reason) => (CLOSE_FAILED, reason.to_owned()),
+        End::Broken(reason) => (CLOSE_FAILED, reason),
+        End::Left | End::Expired => (CLOSE_NORMAL, String::new()),
+    };
+    if let Some(socket) = &mut socket {
+        close(socket, code, reason).await;
+    }
+    drop(reconnected); // 从现在起重连会得到 410
+    stop(&mut child, group).await;
+    Ok(())
+}
+
+/// 在一条连接上转发，直到它断开。
+async fn transfer(tunnel: &mut Tunnel, socket: &mut WebSocket, appearance: &mut Appearance) -> Closed {
     let (mut sink, stream) = socket.split();
-    let (to_peer, mut queue) = mpsc::channel(1);
-    let to_peer = to_peer.sink_map_err(|err| err.to_string());
+    let (to_peer, mut queue) = futures_channel::mpsc::channel(1);
+    let to_peer = to_peer.sink_map_err(|err| Closed::Lost(err.to_string()));
     let incoming = Box::pin(futures_util::stream::unfold(stream, |mut stream| async {
         loop {
-            let reason = match timeout(LOST, stream.next()).await {
+            let closed = match timeout(LOST, stream.next()).await {
                 Ok(Some(Ok(Message::Binary(data)))) => return Some((Ok(data), stream)),
-                Ok(Some(Ok(Message::Close(frame)))) => format!("对方关闭了连接: {frame:?}"),
+                Ok(Some(Ok(Message::Close(Some(frame))))) if frame.code == CLOSE_NORMAL => Closed::Left,
+                Ok(Some(Ok(Message::Close(frame)))) => Closed::Lost(format!("连接被关闭: {frame:?}")),
                 Ok(Some(Ok(_))) => continue,
-                Ok(Some(Err(err))) => format!("接收出错: {err}"),
-                Ok(None) => "连接没有道别就结束了".into(),
-                Err(_) => format!("{} 秒没有收到消息", LOST.as_secs()),
+                Ok(Some(Err(err))) => Closed::Lost(format!("接收出错: {err}")),
+                Ok(None) => Closed::Lost("连接没有道别就结束了".into()),
+                Err(_) => Closed::Lost(format!("{} 秒没有收到消息", LOST.as_secs())),
             };
-            return Some((Err(reason), stream));
+            return Some((Err(closed), stream));
         }
     }));
     let send = async {
@@ -143,9 +249,9 @@ async fn run(
             let message = tokio::select! {
                 data = queue.next() => match data {
                     Some(data) => Message::Binary(data),
-                    None => return "转发已经停止".to_owned(),
+                    None => return Closed::Broken("转发已经停止".into()),
                 },
-                Ok(()) = appearance.changed() => match appearance_notice(&mut appearance) {
+                Ok(()) = appearance.changed() => match appearance_notice(appearance) {
                     Some(notice) => notice,
                     None => continue,
                 },
@@ -153,43 +259,17 @@ async fn run(
             };
             match timeout(LOST, sink.send(message)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => return format!("发送出错: {err}"),
-                Err(_) => return format!("{} 秒没有发送出去", LOST.as_secs()),
+                Ok(Err(err)) => return Closed::Lost(format!("发送出错: {err}")),
+                Err(_) => return Closed::Lost(format!("{} 秒没有发送出去", LOST.as_secs())),
             }
         }
     };
-
-    // 没有托盘也能用，所以它断开了不影响别的。
-    let tray = async {
-        if let Err(err) = tray::forward(Path::new(BUS_ADDRESS_FILE), Path::new(TRAY)).await {
-            eprintln!("maypiped: 托盘连不上: {err}");
+    tokio::select! {
+        result = tunnel.run(incoming, to_peer) => {
+            result.err().unwrap_or_else(|| Closed::Broken("转发已经停止".into()))
         }
-        std::future::pending::<()>().await
-    };
-
-    let end = tokio::select! {
-        _ = tray => unreachable!("一直等着"),
-        status = child.wait() => End::Exited(status),
-        Ok(reason) = &mut stopped => End::Stopped(reason),
-        result = tunnel::run(incoming, to_peer, Local::Accept(listeners)) => {
-            End::Disconnected(result.err().unwrap_or_default())
-        }
-        reason = send => End::Disconnected(reason),
-    };
-    eprintln!("maypiped: 会话结束: {end:?}，持续 {} 秒", started.elapsed().as_secs());
-    let (code, reason) = match end {
-        End::Exited(Ok(status)) if status.success() => (CLOSE_NORMAL, "程序已退出".to_owned()),
-        End::Exited(Ok(status)) => (CLOSE_FAILED, format!("程序异常退出: {status}")),
-        End::Exited(Err(err)) => (CLOSE_FAILED, format!("程序异常退出: {err}")),
-        End::Stopped(reason) => (CLOSE_FAILED, reason.to_owned()),
-        End::Disconnected(reason) => {
-            eprintln!("maypiped: 断开原因: {reason}");
-            (CLOSE_NORMAL, String::new())
-        }
-    };
-    close(&mut sink, code, reason).await;
-    stop(&mut child, group).await;
-    Ok(())
+        closed = send => closed,
+    }
 }
 
 async fn close(sink: &mut (impl Sink<Message> + Unpin), code: u16, reason: String) {

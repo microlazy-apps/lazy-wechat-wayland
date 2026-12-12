@@ -19,7 +19,7 @@ use std::{
 
 use axum::{
     extract::{Path, State, WebSocketUpgrade},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
     serve::ListenerExt,
@@ -226,6 +226,14 @@ async fn connect(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSo
         )
             .into_response();
     }
+    if let Some(id) = text("maypipe-session") {
+        return match app.sessions.find(id) {
+            Some(session) => upgrade.on_upgrade(move |socket| async move {
+                let _ = session.send(socket).await; // 会话可能刚好结束，对方会再连一次，然后得到 410
+            }),
+            None => (StatusCode::GONE, "微服上的会话已经结束，请重新打开应用").into_response(),
+        };
+    }
     match *app.install.lock().unwrap() {
         Install::Running => {
             return (StatusCode::SERVICE_UNAVAILABLE, "正在下载程序，请稍后再试").into_response()
@@ -241,7 +249,11 @@ async fn connect(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSo
     {
         return (StatusCode::BAD_REQUEST, "压缩方式不对").into_response();
     }
-    upgrade.on_upgrade(move |socket| async move {
-        app.sessions.run(socket, &app.program, &compress, app.settings.subscribe()).await
-    })
+    let Ok(id) = token::random() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    let session = HeaderValue::from_str(&id).expect("编号只含字母和数字");
+    let mut response = upgrade.on_upgrade(move |socket| async move {
+        app.sessions.run(socket, id, &app.program, &compress, app.settings.subscribe()).await
+    });
+    response.headers_mut().insert("maypipe-session", session);
+    response
 }
