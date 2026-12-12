@@ -56,7 +56,8 @@ type Appearance = watch::Receiver<Option<String>>;
 enum End {
     Exited(io::Result<ExitStatus>),
     Stopped(&'static str),
-    Disconnected,
+    /// 内容是原因，只写进日志
+    Disconnected(String),
 }
 
 impl Sessions {
@@ -122,13 +123,18 @@ async fn run(
     let started = Instant::now();
     let (mut sink, stream) = socket.split();
     let (to_peer, mut queue) = mpsc::channel(1);
+    let to_peer = to_peer.sink_map_err(|err| err.to_string());
     let incoming = Box::pin(futures_util::stream::unfold(stream, |mut stream| async {
         loop {
-            return match timeout(LOST, stream.next()).await {
-                Ok(Some(Ok(Message::Binary(data)))) => Some((Ok(data), stream)),
-                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_)))) => continue,
-                _ => None,
+            let reason = match timeout(LOST, stream.next()).await {
+                Ok(Some(Ok(Message::Binary(data)))) => return Some((Ok(data), stream)),
+                Ok(Some(Ok(Message::Close(frame)))) => format!("对方关闭了连接: {frame:?}"),
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(err))) => format!("接收出错: {err}"),
+                Ok(None) => "连接没有道别就结束了".into(),
+                Err(_) => format!("{} 秒没有收到消息", LOST.as_secs()),
             };
+            return Some((Err(reason), stream));
         }
     }));
     let send = async {
@@ -137,7 +143,7 @@ async fn run(
             let message = tokio::select! {
                 data = queue.next() => match data {
                     Some(data) => Message::Binary(data),
-                    None => return,
+                    None => return "转发已经停止".to_owned(),
                 },
                 Ok(()) = appearance.changed() => match appearance_notice(&mut appearance) {
                     Some(notice) => notice,
@@ -145,8 +151,10 @@ async fn run(
                 },
                 _ = ping.tick() => Message::Ping(Default::default()),
             };
-            if !matches!(timeout(LOST, sink.send(message)).await, Ok(Ok(()))) {
-                return;
+            match timeout(LOST, sink.send(message)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return format!("发送出错: {err}"),
+                Err(_) => return format!("{} 秒没有发送出去", LOST.as_secs()),
             }
         }
     };
@@ -163,8 +171,10 @@ async fn run(
         _ = tray => unreachable!("一直等着"),
         status = child.wait() => End::Exited(status),
         Ok(reason) = &mut stopped => End::Stopped(reason),
-        _ = tunnel::run(incoming, to_peer, Local::Accept(listeners)) => End::Disconnected,
-        _ = send => End::Disconnected,
+        result = tunnel::run(incoming, to_peer, Local::Accept(listeners)) => {
+            End::Disconnected(result.err().unwrap_or_default())
+        }
+        reason = send => End::Disconnected(reason),
     };
     eprintln!("maypiped: 会话结束: {end:?}，持续 {} 秒", started.elapsed().as_secs());
     let (code, reason) = match end {
@@ -172,7 +182,10 @@ async fn run(
         End::Exited(Ok(status)) => (CLOSE_FAILED, format!("程序异常退出: {status}")),
         End::Exited(Err(err)) => (CLOSE_FAILED, format!("程序异常退出: {err}")),
         End::Stopped(reason) => (CLOSE_FAILED, reason.to_owned()),
-        End::Disconnected => (CLOSE_NORMAL, String::new()),
+        End::Disconnected(reason) => {
+            eprintln!("maypiped: 断开原因: {reason}");
+            (CLOSE_NORMAL, String::new())
+        }
     };
     close(&mut sink, code, reason).await;
     stop(&mut child, group).await;
