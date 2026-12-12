@@ -23,6 +23,6 @@ cp ../target/x86_64-unknown-linux-musl/release/maypiped image/
 COPYFILE_DISABLE=1 tar -C image --no-xattrs -c . | ssh "root@${1:?缺少微服地址}" lzc-docker build --tag "$image" -
 mkdir -p content
 npm ci --ignore-scripts --no-audit --no-fund
-cp lzc-icon.svg content/icon.svg
+cp lzc-icon.png content/icon.png
 npx esbuild sdk.js --bundle --minify --format=esm --outfile=content/sdk.js
 lzc-cli project release -o wechat-wayland.lpk
