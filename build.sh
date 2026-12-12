@@ -17,5 +17,8 @@ if [ "$1" = base ]; then
   exit
 fi
 
-COPYFILE_DISABLE=1 tar -C image --no-xattrs -c . | ssh "root@${1:?缺少微服地址}" lzc-docker build --tag "$image" -
+# 微服会定期清掉没有应用在用的镜像名。内容还在应用镜像里，从它最底下的一层重新取名。
+ssh "root@${1:?缺少微服地址}" "lzc-docker image inspect $base > /dev/null 2>&1 ||
+  lzc-docker tag \$(lzc-docker history -q $image | grep -v missing | tail -1) $base"
+COPYFILE_DISABLE=1 tar -C image --no-xattrs -c . | ssh "root@$1" lzc-docker build --tag "$image" -
 ./package.sh
