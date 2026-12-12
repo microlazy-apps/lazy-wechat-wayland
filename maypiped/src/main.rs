@@ -83,7 +83,11 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
         tokio::spawn(run_install(app.clone(), install));
     }
 
-    let router = Router::new().route("/", get(page)).route("/connect", get(connect)).with_state(app.clone());
+    let router = Router::new()
+        .route("/", get(page))
+        .route("/connect", get(connect))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(app.clone());
     let listener =
         tokio::net::TcpListener::bind(&address).await?.tap_io(|stream| drop(stream.set_nodelay(true)));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

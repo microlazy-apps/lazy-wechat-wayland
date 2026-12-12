@@ -1,0 +1,15 @@
+application:
+  subdomain: wechat-wayland
+  # 每个用户一份实例，聊天数据互相隔离
+  multi_instance: true
+  routes:
+    - /=http://wechat:8080/
+  # 命令行程序没有懒猫的登录状态，这个路径由 maypiped 自己校验令牌
+  public_path:
+    - /connect
+  health_check:
+    test_url: http://wechat:8080/healthz
+services:
+  wechat:
+    image: embed:wechat
+    shm_size: 512M

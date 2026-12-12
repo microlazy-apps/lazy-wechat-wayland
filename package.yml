@@ -1,0 +1,19 @@
+package: community.maypipe.wechat
+version: "0.1.0"
+name: 远程微信 Wayland
+description: 在微服上运行微信，用 maypipe 在 Mac 上显示成原生窗口
+min_os_version: v1.5.0
+unsupported_platforms:
+  - android
+  - ios
+  - tvos
+locales:
+  zh:
+    name: 远程微信 Wayland
+    description: 在微服上运行微信，用 maypipe 在 Mac 上显示成原生窗口
+  en:
+    name: Remote WeChat Wayland
+    description: Runs WeChat on the box and shows it as native Mac windows through maypipe
+permissions:
+  required:
+    - net.internet

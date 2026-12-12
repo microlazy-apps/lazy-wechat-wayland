@@ -1,0 +1,7 @@
+manifest: ./lzc-manifest.yml
+pkgout: ./
+icon: ./lzc-icon.png
+images:
+  wechat:
+    context: ./image
+    dockerfile: ./image/Dockerfile
