@@ -92,7 +92,7 @@
 
   <section id="setup" hidden>
     <h2>在这台 Mac 上安装显示组件</h2>
-    <p>打开「终端」，粘贴下面这行并按回车。装好后微信会自动打开，以后不用再装。</p>
+    <p>打开「终端」，粘贴下面这行并按回车。装好后微信会自动打开，以后会自动更新，不用再装。</p>
     <div class="command"><code id="command"></code><button id="copy">复制</button></div>
     <p class="muted">约 3 MB，支持 Apple 芯片的 Mac。只能用来显示这个应用里的微信。</p>
   </section>
@@ -132,12 +132,13 @@
 </main>
 
 <script type="module">
-  const state = '{{state}}', token = '{{token}}', client = '{{client}}', code = '{{code}}'
+  const state = '{{state}}', token = '{{token}}', client = '{{client}}', code = '{{code}}', signature = '{{signature}}'
   const $ = selector => document.querySelector(selector)
 
   // ---- 打开微信：懒猫客户端在本机带了一个插件，能替网页启动程序
 
   const NOT_INSTALLED = 505 // 插件找不到指定的版本
+  const INSTALLED = 'maypipe' // 指向装过的版本，它会自己更新到 client 再运行
   let installing = false
 
   function show(kind, text, button = true) {
@@ -164,7 +165,10 @@
     if (!installing) show('busy', '正在打开…', false)
     try {
       if (!await isRunning()) {
-        const response = await plugin('attach', { v: client }, { method: 'POST', body: `token=${token}\n` })
+        const body = `token=${token}\nversion=${client}\ncode=${code}\nsignature=${signature}\n`
+        const start = v => plugin('attach', { v }, { method: 'POST', body })
+        let response = await start(client)
+        if (response.status === NOT_INSTALLED) response = await start(INSTALLED)
         if (response.status === NOT_INSTALLED) return askToInstall()
       }
       installing = false

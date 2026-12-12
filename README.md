@@ -6,7 +6,7 @@
 - 直接用 Mac 的输入法，图片可以直接粘贴
 - 可以给窗口加彩色边框和水印，每个用户一份独立实例
 
-需要 Apple 芯片的 Mac。首次打开时按页面提示安装约 3 MB 的显示组件。
+需要 Apple 芯片的 Mac。首次打开时按页面提示安装约 3 MB 的显示组件，以后自动更新。
 
 微信是腾讯的软件，首次启动时从腾讯官网下载，本仓库和镜像都不包含它。本应用不是腾讯官方出品。
 
@@ -31,6 +31,8 @@ lzc-cli lpk install wechat-wayland.lpk
 ```
 
 改了 `maypiped/`、`patches/` 或要更新 maypipe 时，先运行 `./update-maypipe.sh [maypipe 源码目录]`，再提交生成的制品。它需要 maypipe 的源码，以及 Homebrew 的 `waypipe-darwin`、`cargo-zigbuild`。
+
+组件要用发布密钥签名，自动更新只接受签名对得上 `patches/update.pem` 的安装包。密钥默认在 `~/.config/lazy-wechat-wayland/sign.pem`，不在仓库里，请另外备份：弄丢了只能换新密钥，所有用户都要重新手动安装一次。
 
 ## 发布
 

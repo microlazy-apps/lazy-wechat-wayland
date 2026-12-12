@@ -2,7 +2,7 @@
 //!
 //! - `/` 和 `/settings` 由懒猫登录保护：网页让懒猫客户端在 Mac 上启动 maypipe，并把令牌交给它；
 //! - `/connect` 不经懒猫登录（Mac 上的程序没有浏览器的登录状态），自己校验令牌；
-//! - `/connect/client/下载码` 供首次安装时用 curl 下载 Mac 端，下载码每次启动都换。
+//! - `/connect/client/下载码` 供安装和更新时下载 Mac 端，下载码每次启动都换。
 
 mod app_info;
 mod session;
@@ -33,7 +33,7 @@ const USAGE: &str = "\
   MAYPIPED_LISTEN          监听地址，默认 0.0.0.0:8080
   MAYPIPED_DATA            存放令牌的目录，默认 /lzcapp/var
   MAYPIPED_APP_ID          程序的 app_id，用来查它的名称和图标
-  MAYPIPED_CLIENT          Mac 端的安装包，去掉扩展名的文件名就是版本
+  MAYPIPED_CLIENT          Mac 端的安装包，去掉扩展名的文件名就是版本，旁边的 .sig 是签名
   LAZYCAT_APP_DEPLOY_UID   只允许这个懒猫用户打开首页
 ";
 
@@ -173,10 +173,12 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         Install::Failed => "failed",
     };
     let client = app.client.as_ref().and_then(|path| path.file_stem()?.to_str()).unwrap_or_default();
+    let signature = app.client.as_ref().and_then(|path| std::fs::read_to_string(path.with_extension("sig")).ok());
     let html = PAGE
         .replace("{{state}}", state)
         .replace("{{token}}", &app.token)
         .replace("{{client}}", client)
+        .replace("{{signature}}", signature.unwrap_or_default().trim())
         .replace("{{code}}", &app.download_code);
     let headers = [(header::CACHE_CONTROL, "no-store"), (header::X_FRAME_OPTIONS, "DENY")];
     (headers, Html(html)).into_response()

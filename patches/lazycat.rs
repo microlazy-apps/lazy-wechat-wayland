@@ -1,10 +1,10 @@
 //! 「远程微信 Wayland」专用版：只能由懒猫客户端启动，只连这个应用，只显示微信的窗口。
 //!
 //! 懒猫客户端的插件能替网页运行 `catlink/<版本>/catlink`，版本由网页指定，本程序就装成其中一个。
-//! 这个文件不参与主版本的编译，由 update-maypipe.sh 连同 wechat-only.patch 一起加到源码副本里。
+//! 这个文件不参与主版本的编译，由 update-maypipe.sh 连同 update.rs 和 wechat-only.patch 一起加到源码副本里。
 
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     path::Path,
 };
@@ -14,6 +14,9 @@ use objc2_app_kit::{NSAlert, NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::NSString;
 
 use crate::display;
+
+#[path = "update.rs"]
+mod update;
 
 /// 应用在微服上的域名：`wechat-wayland.<微服名>.heiyu.space`。
 const SUBDOMAIN: &str = "wechat-wayland";
@@ -26,8 +29,17 @@ pub fn prepare(args: Vec<OsString>) -> Result<Vec<OsString>, String> {
     }
     // 插件启动程序时设置，指向一个目录，里面的 catlink.conf 是网页给的配置。
     let conf_dir = std::env::var_os("CATLINK_CONF_DIR").ok_or("请在懒猫客户端里打开「远程微信 Wayland」")?;
-    let args = connect_args(&args, &conf_dir)?;
+    let conf = fs::read_to_string(Path::new(&conf_dir).join("catlink.conf"))
+        .map_err(|err| format!("读不到懒猫客户端给的配置: {err}"))?;
+    let host = our_host(&args)?;
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    if let Some(wanted) = update::Wanted::parse(&conf) {
+        // 更新不了就继续用手头的版本，下次打开再试。
+        if let Err(err) = wanted.and_then(|wanted| wanted.switch(&exe, host)) {
+            eprintln!("maypipe: {err}");
+        }
+    }
+    let args = connect_args(host, &conf)?;
     let dir = exe.parent().ok_or("找不到程序所在的目录")?;
     std::env::set_var("MAYPIPE_WAYPIPE", dir.join("waypipe"));
     std::env::set_var("XKB_CONFIG_ROOT", dir.join("xkb"));
@@ -36,8 +48,8 @@ pub fn prepare(args: Vec<OsString>) -> Result<Vec<OsString>, String> {
     Ok(args)
 }
 
-/// 给的参数是 `-s 主机`；配置每行一个 `名称=值`。
-fn connect_args(args: &[OsString], conf_dir: &OsStr) -> Result<Vec<OsString>, String> {
+/// 给的参数是 `-s 主机`。
+fn our_host(args: &[OsString]) -> Result<&str, String> {
     let host = match args {
         [flag, host] if flag == "-s" => host.to_str().unwrap_or_default(),
         _ => return Err("懒猫客户端给的参数不对".into()),
@@ -45,8 +57,11 @@ fn connect_args(args: &[OsString], conf_dir: &OsStr) -> Result<Vec<OsString>, St
     if !is_our_app(host) {
         return Err(format!("{host} 不是「远程微信 Wayland」"));
     }
-    let conf = fs::read_to_string(Path::new(conf_dir).join("catlink.conf"))
-        .map_err(|err| format!("读不到懒猫客户端给的配置: {err}"))?;
+    Ok(host)
+}
+
+/// 配置每行一个 `名称=值`。
+fn connect_args(host: &str, conf: &str) -> Result<Vec<OsString>, String> {
     let token = conf.lines().find_map(|line| line.strip_prefix("token=")).unwrap_or_default().trim();
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("懒猫客户端给的令牌不对".into());
@@ -94,11 +109,9 @@ mod tests {
 
     #[test]
     fn only_our_app_can_be_opened() {
-        let dir = tempfile::tempdir().unwrap();
-        let args = |host: &str| connect_args(&["-s".into(), host.into()], dir.path().as_os_str());
-        fs::write(dir.path().join("catlink.conf"), "token=abc123\n").unwrap();
+        let args = |host: &str, conf| connect_args(our_host(&["-s".into(), host.into()])?, conf);
         assert_eq!(
-            args("wechat-wayland.box.heiyu.space").unwrap(),
+            args("wechat-wayland.box.heiyu.space", "token=abc123\n").unwrap(),
             ["-c", "zstd=6", "https://abc123@wechat-wayland.box.heiyu.space"]
         );
         for host in [
@@ -109,10 +122,9 @@ mod tests {
             "wechat-wayland.evil.com/.heiyu.space",
             "wechat-wayland.a.b.heiyu.space",
         ] {
-            assert!(args(host).is_err(), "{host}");
+            assert!(args(host, "token=abc123\n").is_err(), "{host}");
         }
-        fs::write(dir.path().join("catlink.conf"), "token=abc@evil.com/\n").unwrap();
-        assert!(args("wechat-wayland.box.heiyu.space").is_err());
+        assert!(args("wechat-wayland.box.heiyu.space", "token=abc@evil.com/\n").is_err());
     }
 
     #[test]

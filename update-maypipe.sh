@@ -9,6 +9,10 @@ set -eo pipefail
 source=$(cd "${1:-$(dirname "$0")/../maypipe}" && pwd)
 cd "$(dirname "$0")"
 root=$PWD
+# 发布密钥，自动更新只认用它签名的组件。弄丢了就得让所有用户重新手动安装一次。
+key=${SIGN_KEY:-$HOME/.config/lazy-wechat-wayland/sign.pem}
+openssl=/usr/bin/openssl
+"$openssl" ec -in "$key" -pubout 2> /dev/null | cmp - patches/update.pem || { echo "发布密钥和 patches/update.pem 对不上: $key"; exit 1; }
 work=$root/target/maypipe
 
 # 都在源码副本里进行，不动 maypipe 仓库。maypiped 要用到其中的 crates/tunnel，所以也放进去一起编译。
@@ -24,7 +28,7 @@ export RUSTFLAGS="--remap-path-prefix=$root=. --remap-path-prefix=$HOME=~"
 cp "$work/Cargo.lock" .
 cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/maypiped" image/
 
-cp patches/lazycat.rs "$work/src/"
+cp patches/*.rs patches/update.pem "$work/src/"
 patch --directory "$work" --strip 1 --no-backup-if-mismatch < patches/wechat-only.patch
 (cd "$work" && cargo test --package maypipe lazycat && cargo build --release --package maypipe)
 
@@ -52,5 +56,6 @@ codesign --force --sign - "$package"/lib/*.dylib "$package/waypipe" "$package/ca
 version=maypipe-$(cat "$package"/{catlink,waypipe} "$package"/lib/* | shasum -a 256 | cut -c1-8)
 rm -rf image/client && mkdir image/client
 COPYFILE_DISABLE=1 tar -czf "image/client/$version.tgz" --no-xattrs -C "$package" .
+"$openssl" dgst -sha256 -sign "$key" "image/client/$version.tgz" | xxd -p | tr -d '\n' > "image/client/$version.sig"
 echo "已生成 $version.tgz"
 git -C "$source" rev-parse HEAD > maypipe.commit
