@@ -72,7 +72,12 @@ jobs:
           SOURCE: ${{ needs.image.outputs.image }}
           VERSION: ${{ inputs.version || github.ref_name }}
         run: |
-          image=$(lzc-cli appstore copy-image "$SOURCE" --trace-level quiet | grep -oE 'registry\.lazycat\.cloud/[^[:space:]]+' | tail -1)
+          # 懒猫那边偶尔一直复制不完，lzc-cli 会永远等下去，所以超时重试
+          for _ in 1 2 3; do
+            image=$(timeout 480 lzc-cli appstore copy-image "$SOURCE" --trace-level quiet | grep -oE 'registry\.lazycat\.cloud/[^[:space:]]+' | tail -1) || true
+            [ -z "$image" ] || break
+            echo "::warning::复制镜像没有完成，重试"
+          done
           test -n "$image"
           echo "$image"
           sed -i "s#image: maypipe/wechat:.*#image: $image#" lzc-manifest.yml
