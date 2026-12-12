@@ -28,7 +28,7 @@ export RUSTFLAGS="--remap-path-prefix=$root=. --remap-path-prefix=$HOME=~"
 cp "$work/Cargo.lock" .
 cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/maypiped" image/
 
-cp patches/*.rs patches/update.pem "$work/src/"
+cp patches/*.rs patches/update.pem "$work/crates/maypipe/src/"
 patch --directory "$work" --strip 1 --no-backup-if-mismatch < patches/wechat-only.patch
 (cd "$work" && cargo test --package maypipe lazycat && cargo build --release --package maypipe)
 
