@@ -1,6 +1,5 @@
 *.lpk
-/image/maypiped
-/image/client/
 /content/
+/target/
 node_modules/
 .lzc-cli*

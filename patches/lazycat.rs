@@ -1,7 +1,7 @@
 //! 「远程微信 Wayland」专用版：只能由懒猫客户端启动，只连这个应用，只显示微信的窗口。
 //!
 //! 懒猫客户端的插件能替网页运行 `catlink/<版本>/catlink`，版本由网页指定，本程序就装成其中一个。
-//! 这个文件不参与主版本的编译，由 build.sh 连同 wechat-only.patch 一起加到源码副本里。
+//! 这个文件不参与主版本的编译，由 update-maypipe.sh 连同 wechat-only.patch 一起加到源码副本里。
 
 use std::{
     ffi::{OsStr, OsString},
