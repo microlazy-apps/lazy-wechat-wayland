@@ -32,6 +32,15 @@ lzc-cli lpk install wechat-wayland.lpk
 
 改了 `maypiped/`、`patches/` 或要更新 maypipe 时，先运行 `./update-maypipe.sh [maypipe 源码目录]`，再提交生成的制品。它需要 maypipe 的源码，以及 Homebrew 的 `waypipe-darwin`、`cargo-zigbuild`。
 
+## 发布
+
+```sh
+git tag -a v0.1.1 -m '这次更新了什么'
+git push origin v0.1.1
+```
+
+推送标签后自动打包、发 GitHub Release 并提交懒猫商店审核，标签的说明就是更新说明。只想打包时，在 Actions 里手动运行 Release。
+
 ## 第三方程序
 
 Mac 端组件里带有 [waypipe-darwin v0.11.2-darwin.1](https://github.com/J-x-Z/waypipe-darwin/releases/tag/v0.11.2-darwin.1)，以 GPLv3 授权，许可证随组件附带。

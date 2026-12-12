@@ -18,8 +18,4 @@ if [ "$1" = base ]; then
 fi
 
 COPYFILE_DISABLE=1 tar -C image --no-xattrs -c . | ssh "root@${1:?缺少微服地址}" lzc-docker build --tag "$image" -
-mkdir -p content
-npm ci --ignore-scripts --no-audit --no-fund
-cp lzc-icon.png content/icon.png
-npx esbuild sdk.js --bundle --minify --format=esm --outfile=content/sdk.js
-lzc-cli project release -o wechat-wayland.lpk
+./package.sh

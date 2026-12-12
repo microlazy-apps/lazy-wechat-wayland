@@ -1,0 +1,122 @@
+name: Release
+
+# 推送版本标签：打包、发 GitHub Release、提交懒猫商店审核。更新说明取自标签的说明。
+# 手动运行：只打包，安装包在这次运行的附件里。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号，如 0.1.1"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  LZC_CLI: "@lazycatcloud/lzc-cli@2.0.9"
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ghcr.io/${{ github.repository }}@${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        id: base
+        with:
+          context: base
+          platforms: linux/amd64
+          provenance: false
+          push: true
+          tags: ghcr.io/${{ github.repository }}:base
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: docker/build-push-action@v6
+        id: push
+        with:
+          context: image
+          platforms: linux/amd64
+          provenance: false
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
+          build-contexts: maypipe/wechat-base:1=docker-image://ghcr.io/${{ github.repository }}@${{ steps.base.outputs.digest }}
+
+  package:
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global "$LZC_CLI"
+      - name: 登录懒猫
+        env: &account
+          LAZYCAT_USERNAME: ${{ secrets.LAZYCAT_USERNAME }}
+          LAZYCAT_PASSWORD: ${{ secrets.LAZYCAT_PASSWORD }}
+        run: .github/login.sh
+      - name: 打包
+        env:
+          SOURCE: ${{ needs.image.outputs.image }}
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          image=$(lzc-cli appstore copy-image "$SOURCE" --trace-level quiet | grep -oE 'registry\.lazycat\.cloud/[^[:space:]]+' | tail -1)
+          test -n "$image"
+          echo "$image"
+          sed -i "s#image: maypipe/wechat:.*#image: $image#" lzc-manifest.yml
+          sed -i "s/^version: .*/version: ${VERSION#v}/" package.yml
+          grep -F "$image" lzc-manifest.yml
+          ./package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lpk
+          path: wechat-wayland.lpk
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global "$LZC_CLI"
+      - uses: actions/download-artifact@v4
+        with:
+          name: lpk
+      - name: 取更新说明
+        run: |
+          # checkout 拿到的标签不带说明，重新取一次
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag --list --format='%(contents)' "$GITHUB_REF_NAME" > changelog.md
+      - name: 发 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          file=wechat-wayland-$GITHUB_REF_NAME.lpk
+          cp wechat-wayland.lpk "$file"
+          gh release create "$GITHUB_REF_NAME" "$file" --notes-file changelog.md
+      - name: 登录懒猫
+        env: *account
+        run: .github/login.sh
+      - name: 提交商店审核
+        # 商店检查不通过时 lzc-cli 也正常退出，所以要看它有没有提示成功
+        run: |
+          lzc-cli appstore publish wechat-wayland.lpk --clangs zh:changelog.md < /dev/null | tee publish.log
+          grep -E '提交成功|submitted successfully' publish.log
