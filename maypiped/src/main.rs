@@ -6,6 +6,7 @@
 //!   下载码每次启动都换。
 
 mod app_info;
+mod files;
 mod session;
 mod settings;
 mod token;
@@ -18,10 +19,11 @@ use std::{
 };
 
 use axum::{
+    body::Body,
     extract::{Path, State, WebSocketUpgrade},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     serve::ListenerExt,
     Router,
 };
@@ -111,6 +113,7 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
         .route("/", get(page))
         .route("/settings", get(read_settings).put(change_settings))
         .route("/connect", get(connect))
+        .route("/connect/files", post(transfer_files))
         .route("/connect/install/{code}", get(install_script))
         .route("/connect/client/{code}", get(download_client))
         .route("/healthz", get(|| async { "ok" }))
@@ -212,11 +215,28 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     (headers, Html(html)).into_response()
 }
 
+/// 命令行程序没有懒猫的登录状态，用令牌证明身份。
+fn check_token(app: &App, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    let given = headers.get("authorization").and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
+    if token::matches(&app.token, given.unwrap_or_default()) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "令牌不对，请在懒猫里重新打开应用"))
+    }
+}
+
+async fn transfer_files(State(app): State<Arc<App>>, headers: HeaderMap, body: Body) -> Response {
+    if let Err(denied) = check_token(&app, &headers) {
+        return denied.into_response();
+    }
+    let operation = headers.get("maypipe-files").and_then(|value| value.to_str().ok());
+    files::handle(operation.unwrap_or_default(), body).await
+}
+
 async fn connect(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    let given = text("authorization").and_then(|value| value.strip_prefix("Bearer ")).unwrap_or_default();
-    if !token::matches(&app.token, given) {
-        return (StatusCode::UNAUTHORIZED, "令牌不对，请在懒猫里重新打开应用").into_response();
+    if let Err(denied) = check_token(&app, &headers) {
+        return denied.into_response();
     }
     // 两端的转发协议不同就没法通信。要在取代正在用的连接之前拒绝。
     if text("maypipe-tunnel") != Some(tunnel::PROTOCOL) {

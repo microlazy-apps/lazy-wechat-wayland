@@ -59,6 +59,8 @@
   .detail { display: grid; gap: 10px }
   .option + .option { border-top: 1px solid var(--line); padding-top: 18px }
 
+  #files { margin-top: 18px; gap: 12px }
+  select { font: inherit; color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px }
   input[type=checkbox] { appearance: none; width: 40px; height: 24px; margin: 0; border-radius: 12px; background: light-dark(#c9cfcb, #454c48); position: relative; cursor: pointer; transition: background .15s }
   input[type=checkbox]::after { content: ""; position: absolute; inset: 2px auto 2px 2px; width: 20px; border-radius: 50%; background: #fff; transition: transform .15s }
   input[type=checkbox]:checked { background: var(--accent) }
@@ -123,6 +125,24 @@
         </div>
       </div>
     </div>
+  </section>
+
+  <section>
+    <h2>传文件</h2>
+    <p class="muted" id="files-hint">在访达和微信之间复制粘贴文件，或者把文件从访达拖进聊天窗口。</p>
+    <form class="options" id="files">
+      <label class="row">不用确认就直接传的大小
+        <select name="limit">
+          <option value="0">每次都问</option><option value="2MB">2 MB 以内</option><option value="10MB">10 MB 以内</option>
+          <option value="50MB">50 MB 以内</option><option value="200MB">200 MB 以内</option>
+        </select>
+      </label>
+      <label class="row">传过的文件在两边保留多久
+        <select name="days">
+          <option value="1">1 天</option><option value="7">7 天</option><option value="30">30 天</option><option value="365">1 年</option>
+        </select>
+      </label>
+    </form>
   </section>
 
   <footer class="muted">
@@ -218,13 +238,13 @@
     show('error', '微信下载失败。请检查微服的网络，然后重启这个应用。', false)
   }
 
-  // ---- 窗口外观
+  // ---- 设置
 
   const COLORS = {
     粉色: '#ff2d9b', 红色: '#ff2d2d', 橙色: '#ff8a00', 黄色: '#ffd60a',
     绿色: '#1ed760', 青色: '#00d5ff', 蓝色: '#1677ff', 紫色: '#a855ff',
   }
-  const form = $('#look')
+  const form = $('#look'), files = $('#files')
   for (const [name, color] of Object.entries(COLORS)) {
     const input = Object.assign(document.createElement('input'), { type: 'radio', name: 'color', value: color, title: name })
     input.style.setProperty('--color', color)
@@ -232,18 +252,21 @@
     $('.colors').append(input)
   }
 
-  function fill({ border, watermark }) {
+  function fill({ border, watermark, clipboard }) {
     form.border.checked = border.enabled
     form.color.value = border.color
     form.width.value = border.width
     form.watermark.checked = watermark.enabled
     form.opacity.value = watermark.opacity * 100
+    files.limit.value = clipboard.auto_transfer_limit
+    files.days.value = clipboard.keep_days
     preview()
   }
 
   const read = () => ({
     border: { enabled: form.border.checked, color: form.color.value || COLORS.粉色, width: +form.width.value },
     watermark: { enabled: form.watermark.checked, opacity: form.opacity.value / 100 },
+    clipboard: { auto_transfer_limit: files.limit.value, keep_days: +files.days.value },
   })
 
   function preview() {
@@ -259,23 +282,26 @@
     }
   }
 
-  async function save() {
+  async function save(hint, done) {
     const response = await fetch('/settings', { method: 'PUT', body: JSON.stringify(read()) }).catch(() => null)
-    $('#hint').textContent = response?.ok ? '已保存，打开着的微信窗口也已更新。' : '没有保存成功，请刷新页面再试。'
+    hint.textContent = response?.ok ? done : '没有保存成功，请刷新页面再试。'
   }
 
   let saving
   form.oninput = () => {
     preview()
     clearTimeout(saving)
-    saving = setTimeout(save, 200)
+    saving = setTimeout(save, 200, $('#hint'), '已保存，打开着的微信窗口也已更新。')
   }
+  files.onchange = () => save($('#files-hint'), '已保存，下次传文件时生效。')
 
   const saved = await fetch('/settings').then(response => response.json()).catch(() => null)
   if (!saved) $('#hint').textContent = '用来和 Mac 本机的窗口区分。在这里改过之前，以 Mac 上的配置文件为准。'
-  fill(saved ?? {
+  fill({
     border: { enabled: false, color: COLORS.粉色, width: 3 },
     watermark: { enabled: false, opacity: 0.6 },
+    clipboard: { auto_transfer_limit: '2MB', keep_days: 7 },
+    ...saved, // 以前保存的没有后来加的项
   })
 </script>
 </html>
