@@ -148,6 +148,13 @@ mod tests {
     }
 
     #[test]
+    fn converted_arguments_are_a_web_address() {
+        let mut args = connect_args("wechat-wayland.box.heiyu.space", "token=abc123\n").unwrap();
+        assert!(crate::args::take_option(&mut args, &["--tray"]));
+        assert!(crate::remote::websocket::Target::parse(&args).unwrap().is_some());
+    }
+
+    #[test]
     fn only_wechat_is_shown() {
         assert!(is_wechat("wechat") && is_wechat("com.tencent.wechatappex"));
         assert!(!is_wechat("") && !is_wechat("foot") && !is_wechat("wechat.foot"));

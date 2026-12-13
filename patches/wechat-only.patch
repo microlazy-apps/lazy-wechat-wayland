@@ -1,8 +1,8 @@
 --- a/crates/maypipe/src/mac/dock.rs
 +++ b/crates/maypipe/src/mac/dock.rs
-@@ -64,7 +64,9 @@
-     /// 应用名称只在进程向系统登记时读一次。AppKit 启动时会登记，
-     /// `NSScreen` 和键盘布局接口也会，所以都要放到改名之后。
+@@ -87,7 +87,9 @@ impl App {
+     /// registers it, and so do `NSScreen` and the keyboard layout functions, so all of those have
+     /// to come after renaming.
      pub fn start_app_kit(&mut self, i: usize) {
 -        let name = safe_app_id(&self.windows[i]).map(|app_id| self.load_app_name(app_id));
 +        let app_id = safe_app_id(&self.windows[i]);
@@ -13,15 +13,15 @@
          self.follow_mac_layout();
 --- a/crates/maypipe/src/main.rs
 +++ b/crates/maypipe/src/main.rs
-@@ -8,6 +8,7 @@
- mod dbus;
+@@ -9,6 +9,7 @@ mod dbus;
  mod display;
+ mod i18n;
  mod input;
 +mod lazycat;
  mod mac;
  mod remote;
  mod tray;
-@@ -67,7 +68,13 @@
+@@ -100,7 +101,13 @@ extern "C" fn forward_signal(sig: libc::c_int) {
  }
  
  fn main() -> ExitCode {
@@ -35,8 +35,8 @@
 +    };
      match args.first().and_then(|a| a.to_str()) {
          None | Some("-h" | "--help") => {
-             print!("{USAGE}");
-@@ -97,7 +104,7 @@
+             print!("{}", pick(USAGE, USAGE_ZH));
+@@ -131,7 +138,7 @@ fn main() -> ExitCode {
      match result {
          Ok(never) => match never {},
          Err(err) => {
