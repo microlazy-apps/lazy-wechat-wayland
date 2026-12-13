@@ -4,6 +4,7 @@
 # 用 maypipe 已提交的代码重新编译两个制品，编好后要提交进仓库：
 #   image/client/*.tgz   Mac 上的微信专用版，打了 patches/ 里的补丁
 #   image/maypiped       微服上的服务端
+# 要先运行 update-waypipe.sh。
 # 只改应用本身（镜像、应用信息）时不用运行，也不需要 maypipe 的源码。
 set -eo pipefail
 source=$(cd "${1:-$(dirname "$0")/../maypipe}" && pwd)
@@ -37,9 +38,8 @@ package=$root/target/package
 rm -rf "$package"
 mkdir -p "$package/lib"
 cp "$CARGO_TARGET_DIR/release/maypipe" "$package/catlink"
-cp -L "$(command -v waypipe)" "$package/waypipe"
+cp target/waypipe/mac/* "$package/"
 cp -RL "$(brew --prefix xkeyboard-config)/share/X11/xkb" "$package/xkb"
-cp -L "$(brew --prefix waypipe-darwin)"/LICENSE* "$package/"
 chmod -R u+w "$package"
 for program in catlink waypipe; do
   for library in $(otool -L "$package/$program" | sed -n 's/^\t\(.*homebrew[^ ]*\) .*/\1/p'); do

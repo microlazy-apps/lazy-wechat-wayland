@@ -20,8 +20,10 @@
 |---|---|
 | `image/client/*.tgz` | Mac 端组件，只能用来显示本应用里的微信 |
 | `image/maypiped` | 微服上的服务端，源码在 `maypiped/` |
+| `image/waypipe` | 微服上的 waypipe |
 | `maypipe.commit` | 制品对应的 maypipe 提交 |
-| `patches/` | Mac 端组件在 maypipe 上的改动 |
+| `waypipe.commit` | 制品对应的 waypipe-darwin 提交 |
+| `patches/` | 在 maypipe 和 waypipe 上的改动 |
 | `base/`、`image/` | 基础镜像和应用镜像 |
 
 ## 构建
@@ -32,7 +34,7 @@
 lzc-cli lpk install wechat-wayland.lpk
 ```
 
-改了 `maypiped/`、`patches/` 或要更新 maypipe 时，先运行 `./update-maypipe.sh [maypipe 源码目录]`，再提交生成的制品。它需要 maypipe 的源码，以及 Homebrew 的 `waypipe-darwin`、`cargo-zigbuild`。
+改了 `maypiped/`、`patches/` 或要更新 maypipe 时，先运行 `./update-waypipe.sh` 和 `./update-maypipe.sh [maypipe 源码目录]`，再提交生成的制品。它们需要 maypipe 的源码、Docker，以及 Homebrew 的 `lz4`、`zstd`、`bindgen`、`xkeyboard-config`、`cargo-zigbuild`。
 
 组件要用发布密钥签名，自动更新只接受签名对得上 `patches/update.pem` 的安装包。密钥默认在 `~/.config/lazy-wechat-wayland/sign.pem`，不在仓库里，请另外备份：弄丢了只能换新密钥，所有用户都要重新手动安装一次。
 
@@ -47,4 +49,4 @@ git push origin v0.1.1
 
 ## 第三方程序
 
-Mac 端组件里带有 [waypipe-darwin v0.11.2-darwin.1](https://github.com/J-x-Z/waypipe-darwin/releases/tag/v0.11.2-darwin.1)，以 GPLv3 授权，许可证随组件附带。
+镜像和 Mac 端组件里带有修改过的 [waypipe-darwin](https://github.com/J-x-Z/waypipe-darwin)，以 GPLv3 授权，许可证随组件附带。改动是滚动时挪动已有的画面，只补传差别：源码是 `waypipe.commit` 对应的提交加上 `patches/waypipe-scroll.patch`，用 `update-waypipe.sh` 编译。
