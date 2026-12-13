@@ -6,7 +6,9 @@
 use std::{
     ffi::OsString,
     fs,
+    os::unix::process::CommandExt,
     path::Path,
+    process::{Command, Stdio},
 };
 
 use objc2::MainThreadMarker;
@@ -22,10 +24,19 @@ mod update;
 const SUBDOMAIN: &str = "wechat-wayland";
 const DOMAIN: &str = ".heiyu.space";
 
+/// 另开的进程用它弹窗，后面是内容。
+const ALERT: &str = "__alert";
+
 /// 把懒猫客户端给的参数换成 maypipe 的参数，并让程序用上一起打包的库。
 pub fn prepare(args: Vec<OsString>) -> Result<Vec<OsString>, String> {
     if args.first().is_some_and(|arg| arg == display::SUBCOMMAND || arg == tray::SUBCOMMAND) {
         return Ok(args); // 由主进程启动，环境变量已经继承
+    }
+    if let [command, error] = &args[..] {
+        if command == ALERT {
+            alert(&error.to_string_lossy());
+            std::process::exit(0);
+        }
     }
     // 插件启动程序时设置，指向一个目录，里面的 catlink.conf 是网页给的配置。
     let conf_dir = std::env::var_os("CATLINK_CONF_DIR").ok_or("请在懒猫客户端里打开「远程微信 Wayland」")?;
@@ -89,9 +100,18 @@ pub fn require_wechat(app_id: Option<&str>) {
     }
 }
 
-/// 没有终端可以看报错，弹窗告诉用户。
+/// 没有终端可以看报错，弹窗告诉用户。另开一个进程来弹，自己马上退出，
+/// 否则用户点掉弹窗之前，网页一直以为微信还开着。
 pub fn show_error(error: &str) {
     eprintln!("maypipe: {error}");
+    let shown = std::env::current_exe()
+        .and_then(|exe| Command::new(exe).args([ALERT, error]).stdin(Stdio::null()).process_group(0).spawn());
+    if shown.is_err() {
+        alert(error);
+    }
+}
+
+fn alert(error: &str) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);

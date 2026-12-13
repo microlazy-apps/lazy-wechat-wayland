@@ -4,7 +4,10 @@ use std::{
     io,
     path::Path,
     process::{ExitStatus, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -43,6 +46,8 @@ const CLOSE_FAILED: u16 = 4000;
 pub struct Sessions {
     current: Mutex<Option<Current>>,
     running: tokio::sync::Mutex<()>,
+    /// 正在运行的 waypipe 的进程号，没有时是 0。
+    waypipe: AtomicU32,
 }
 
 struct Current {
@@ -99,7 +104,9 @@ impl Sessions {
         let (reconnect, reconnected) = mpsc::channel(1);
         self.replace(Some(Current { id, stop, reconnect }), "已在别处打开");
         let _running = self.running.lock().await;
-        if let Err(err) = run(socket, reconnected, program, compress, appearance, stopped).await {
+        let result = run(socket, reconnected, program, compress, appearance, stopped, &self.waypipe).await;
+        self.waypipe.store(0, Ordering::Relaxed);
+        if let Err(err) = result {
             eprintln!("maypiped: 连接失败: {err}");
         }
     }
@@ -109,6 +116,15 @@ impl Sessions {
         let current = self.current.lock().unwrap();
         let current = current.as_ref().filter(|current| current.id == id)?;
         (!current.reconnect.is_closed()).then(|| current.reconnect.clone())
+    }
+
+    /// 程序是否已经开始显示。waypipe 为连上它的每个程序各开一个子进程。
+    pub fn is_shown(&self) -> bool {
+        let waypipe = self.waypipe.load(Ordering::Relaxed);
+        let children = std::fs::read_to_string(format!("/proc/{waypipe}/task/{waypipe}/children"));
+        children.unwrap_or_default().split_whitespace().any(|child| {
+            std::fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|name| name.trim() == "waypipe")
+        })
     }
 
     pub async fn stop(&self) {
@@ -131,6 +147,7 @@ async fn run(
     compress: &str,
     mut appearance: Appearance,
     mut stopped: oneshot::Receiver<&'static str>,
+    waypipe: &AtomicU32,
 ) -> io::Result<()> {
     // 排队期间又来了更新的连接。
     if let Ok(reason) = stopped.try_recv() {
@@ -162,6 +179,7 @@ async fn run(
         .spawn()?;
 
     let group = child.id().expect("刚启动，还没等过它") as i32;
+    waypipe.store(group as u32, Ordering::Relaxed);
     let started = Instant::now();
     // 没有托盘也能用，所以它断开了不影响别的。
     let tray = async {

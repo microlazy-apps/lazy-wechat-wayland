@@ -111,6 +111,7 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
 
     let router = Router::new()
         .route("/", get(page))
+        .route("/shown", get(is_shown))
         .route("/settings", get(read_settings).put(change_settings))
         .route("/connect", get(connect))
         .route("/connect/files", post(transfer_files))
@@ -150,6 +151,14 @@ fn check_owner(app: &App, headers: &HeaderMap) -> Result<(), (StatusCode, &'stat
         return Err((StatusCode::FORBIDDEN, "只有这个应用的主人可以打开"));
     }
     Ok(())
+}
+
+/// 微信的窗口是否已经出来，网页用来显示状态。
+async fn is_shown(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(denied) = check_owner(&app, &headers) {
+        return denied.into_response();
+    }
+    ([(header::CACHE_CONTROL, "no-store")], app.sessions.is_shown().to_string()).into_response()
 }
 
 async fn read_settings(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {

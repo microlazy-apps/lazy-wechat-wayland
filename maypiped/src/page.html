@@ -35,7 +35,7 @@
   .launch > div { flex: 1; min-width: 0 }
   #status { display: flex; align-items: baseline; gap: 8px; color: var(--muted) }
   #status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dot, #a5aca8); flex: none }
-  #status[data-kind=busy] { --dot: #e0a100 }
+  #status:is([data-kind=busy], [data-kind=starting]) { --dot: #e0a100 }
   #status[data-kind=on] { --dot: var(--accent) }
   #status[data-kind=error] { --dot: #e5484d; color: var(--text) }
 
@@ -193,11 +193,22 @@
       }
       installing = false
       $('#setup').hidden = true
-      show('on', '微信已经打开', false)
+      await showRunning()
     } catch (error) {
       console.error(error)
       show('error', `打不开，请确认是在 Mac 的懒猫客户端里。${error.message}`)
     }
+  }
+
+  let startedAt
+  // 程序在运行，窗口不一定已经出来。
+  async function showRunning() {
+    const response = await fetch('/shown', { cache: 'no-store' }).catch(() => null)
+    if (!response?.ok) return show('starting', '连不上微服，正在重连…', false)
+    if (await response.text() === 'true') return show('on', '微信已经打开', false)
+    if ($('#status').dataset.kind !== 'starting') startedAt = Date.now()
+    const slow = Date.now() - startedAt > 20_000
+    show('starting', slow ? '微信还在启动，微服比较忙时会慢一些，请不要重启应用' : '正在启动微信，窗口稍后弹出', false)
   }
 
   function askToInstall() {
@@ -210,7 +221,9 @@
 
   async function refresh() {
     if (installing) return open()
-    if ($('#status').dataset.kind === 'on' && !await isRunning()) show('off', '微信没有打开')
+    if (!['on', 'starting'].includes($('#status').dataset.kind)) return
+    if (await isRunning()) await showRunning()
+    else show('off', '微信没有打开')
   }
 
   // 等上一次查完再查下一次，否则安装好的那一刻可能启动两次。
