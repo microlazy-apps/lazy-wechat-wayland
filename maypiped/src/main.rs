@@ -241,7 +241,7 @@ async fn web_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 }
 
 async fn connect_web(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
-    if let Err(denied) = check_owner(&app, &headers).and_then(|()| check_origin(&headers)) {
+    if let Err(denied) = check_owner(&app, &headers).and_then(|()| check_origin(&app.domain, &headers)) {
         return denied.into_response();
     }
     if *app.install.lock().unwrap() != Install::Done {
@@ -251,7 +251,7 @@ async fn connect_web(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: W
 }
 
 async fn web_ime(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
-    if let Err(denied) = check_owner(&app, &headers).and_then(|()| check_origin(&headers)) {
+    if let Err(denied) = check_owner(&app, &headers).and_then(|()| check_origin(&app.domain, &headers)) {
         return denied.into_response();
     }
     upgrade.on_upgrade(move |socket| async move {
@@ -262,10 +262,12 @@ async fn web_ime(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSo
 }
 
 /// 浏览器允许别的网站连到这里，还会带上懒猫的登录状态，所以要看是哪个网页发起的。
-fn check_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+/// 懒猫转发时会把 `Host` 换成内部的名称，所以用应用的域名来比；不在懒猫里运行时没有域名。
+fn check_origin(domain: &str, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     let text = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok());
     let origin = text("origin").and_then(|origin| origin.split_once("://")).map(|(_, host)| host);
-    if origin.is_some() && origin == text("host") {
+    let ours = if domain.is_empty() { text("host") } else { Some(domain) };
+    if origin.is_some() && origin == ours {
         Ok(())
     } else {
         Err((StatusCode::FORBIDDEN, "只能从这个应用的网页连接"))
@@ -341,17 +343,19 @@ mod tests {
 
     #[test]
     fn only_our_own_page_may_connect() {
-        let check = |origin: Option<&'static str>| {
+        let check = |domain: &str, origin: Option<&'static str>| {
             let mut headers = HeaderMap::new();
-            headers.insert("host", HeaderValue::from_static("app.example"));
+            headers.insert("host", HeaderValue::from_static("wechat:8080"));
             if let Some(origin) = origin {
                 headers.insert("origin", HeaderValue::from_static(origin));
             }
-            check_origin(&headers).is_ok()
+            check_origin(domain, &headers).is_ok()
         };
-        assert!(check(Some("https://app.example")));
-        assert!(!check(Some("https://evil.example")));
-        assert!(!check(Some("null")));
-        assert!(!check(None));
+        assert!(check("app.example", Some("https://app.example")));
+        assert!(check("", Some("http://wechat:8080")));
+        for other in [Some("https://evil.example"), Some("null"), None] {
+            assert!(!check("app.example", other));
+            assert!(!check("", other));
+        }
     }
 }
