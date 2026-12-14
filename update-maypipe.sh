@@ -1,9 +1,10 @@
 #!/bin/bash
 # 用法: ./update-maypipe.sh [maypipe 源码目录，默认 ../maypipe]
 #
-# 用 maypipe 已提交的代码重新编译两个制品，编好后要提交进仓库：
+# 用 maypipe 已提交的代码重新编译三个制品，编好后要提交进仓库：
 #   image/client/*.tgz   Mac 上的微信专用版，打了 patches/ 里的补丁
 #   image/maypiped       微服上的服务端
+#   image/maypipe-relay  没有 Mac 连着时保管微信
 # 要先运行 update-waypipe.sh。
 # 只改应用本身（镜像、应用信息）时不用运行，也不需要 maypipe 的源码。
 set -eo pipefail
@@ -25,9 +26,9 @@ export CARGO_TARGET_DIR=$root/target/build
 # 制品会公开，别带上本机的目录。
 export RUSTFLAGS="--remap-path-prefix=$root=. --remap-path-prefix=$HOME=~"
 (cd "$work" && cargo test --package maypiped &&
-  cargo zigbuild --release --package maypiped --target x86_64-unknown-linux-musl)
+  cargo zigbuild --release --package maypiped --package maypipe-relay --target x86_64-unknown-linux-musl)
 cp "$work/Cargo.lock" .
-cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/maypiped" image/
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/"{maypiped,maypipe-relay} image/
 
 cp patches/*.rs patches/update.pem "$work/crates/maypipe/src/"
 patch --directory "$work" --strip 1 --no-backup-if-mismatch < patches/wechat-only.patch

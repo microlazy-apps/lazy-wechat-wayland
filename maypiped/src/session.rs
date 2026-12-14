@@ -1,8 +1,10 @@
-//! 一次连接：启动程序、转发画面，断开后结束程序。
+//! 启动程序，把画面转发给连上来的 Mac。
+//!
+//! 程序由 `maypipe-relay` 保管，没有 Mac 连着时也一直运行，换一条连接就重新显示它的窗口。
 
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -18,24 +20,24 @@ use tokio::{
     net::UnixListener,
     process::{Child, Command},
     sync::{mpsc, oneshot, watch},
-    time::{interval, sleep, sleep_until, timeout},
+    time::{interval, sleep_until, timeout},
 };
 use tunnel::{Local, Tunnel};
 
 use crate::{app_info, tray};
 
+/// `maypipe-relay` 的目录，里面各个文件的用途见它的 `keep.rs`。
+const RELAY: &str = "/tmp/maypiped-relay";
 const WAYPIPE: &str = "/tmp/maypiped-waypipe";
 const IBUS: &str = "/tmp/maypiped-ibus";
-const IBUS_ADDRESS_FILE: &str = "/tmp/maypiped-ibus-address";
 const TRAY: &str = "/tmp/maypiped-tray";
 /// 程序把它的会话总线地址写到这里，没有总线的程序不写。
 const BUS_ADDRESS_FILE: &str = "/tmp/maypiped-bus-address";
 const PING: Duration = Duration::from_secs(5);
 /// 这么久收不到任何消息（包括 ping 的回应），就当对方已经断开。
 const LOST: Duration = Duration::from_secs(15);
-/// 断线后程序留这么久，等对方重连。合上电脑过一夜也接得回来。
+/// 断线后会话留这么久。这期间重连，窗口原样不动；再晚就要重新打开，窗口会重建。
 const KEEP: Duration = Duration::from_secs(12 * 60 * 60);
-const EXIT_GRACE: Duration = Duration::from_secs(8);
 
 /// 正常关闭；其他关闭码表示出了问题，原因写在消息里。
 const CLOSE_NORMAL: u16 = 1000;
@@ -45,9 +47,10 @@ const CLOSE_FAILED: u16 = 4000;
 #[derive(Default)]
 pub struct Sessions {
     current: Mutex<Option<Current>>,
-    running: tokio::sync::Mutex<()>,
-    /// 正在运行的 waypipe 的进程号，没有时是 0。
-    waypipe: AtomicU32,
+    /// 程序换了连接也接着运行。转发时一直锁着，所以同时只有一条连接。
+    running: tokio::sync::Mutex<Option<Running>>,
+    /// 正在显示的程序的进程号，没有 Mac 连着时是 0。
+    shown: AtomicU32,
 }
 
 struct Current {
@@ -56,6 +59,12 @@ struct Current {
     stop: oneshot::Sender<&'static str>,
     /// 断线重连后，把新的连接交给会话。
     reconnect: mpsc::Sender<WebSocket>,
+}
+
+struct Running {
+    /// `maypipe-relay hold`，程序结束时带着同样的状态退出
+    holder: Child,
+    compress: String,
 }
 
 pub struct Program {
@@ -103,12 +112,113 @@ impl Sessions {
         let (stop, stopped) = oneshot::channel();
         let (reconnect, reconnected) = mpsc::channel(1);
         self.replace(Some(Current { id, stop, reconnect }), "已在别处打开");
-        let _running = self.running.lock().await;
-        let result = run(socket, reconnected, program, compress, appearance, stopped, &self.waypipe).await;
-        self.waypipe.store(0, Ordering::Relaxed);
+        let result = self.show(socket, reconnected, stopped, program, compress, appearance).await;
+        self.shown.store(0, Ordering::Relaxed);
         if let Err(err) = result {
             eprintln!("maypiped: 连接失败: {err}");
         }
+    }
+
+    /// 在这条连接上显示程序，直到程序退出或对方离开。
+    async fn show(
+        &self,
+        mut socket: WebSocket,
+        mut reconnected: mpsc::Receiver<WebSocket>,
+        mut stopped: oneshot::Receiver<&'static str>,
+        program: &Program,
+        compress: &str,
+        mut appearance: Appearance,
+    ) -> io::Result<()> {
+        let mut running = self.running.lock().await;
+        // 排队期间又来了更新的连接。
+        if let Ok(reason) = stopped.try_recv() {
+            close(&mut socket, CLOSE_FAILED, reason.into()).await;
+            return Ok(());
+        }
+        if !matches!(timeout(LOST, greet(&mut socket, program, &mut appearance)).await, Ok(Ok(()))) {
+            return Ok(()); // 对方已经断开
+        }
+        // 顺序与 maypipe 里的 `forward` 一致。
+        let listeners = vec![listen(WAYPIPE)?, listen(IBUS)?, listen(TRAY)?];
+        if running.as_mut().is_some_and(|running| !matches!(running.holder.try_wait(), Ok(None))) {
+            *running = None; // 没有连接时退出了
+        }
+        let Running { holder, compress: used } = match &mut *running {
+            Some(running) => running,
+            none => none.insert(Running::start(program, compress)?),
+        };
+        if used != compress {
+            close(&mut socket, CLOSE_FAILED, format!("程序正在以 -c {used} 运行，请用同样的压缩方式")).await;
+            return Ok(());
+        }
+        self.shown.store(holder.id().unwrap_or_default(), Ordering::Relaxed);
+        // 丢掉它，程序就回到没有显示端的状态。
+        let mut display = relay().args(["attach", RELAY, WAYPIPE, IBUS]).kill_on_drop(true).spawn()?;
+        let started = Instant::now();
+        // 没有托盘也能用，所以它断开了不影响别的。
+        let tray = async {
+            if let Err(err) = tray::forward(Path::new(BUS_ADDRESS_FILE), Path::new(TRAY)).await {
+                eprintln!("maypiped: 托盘连不上: {err}");
+            }
+            std::future::pending::<()>().await
+        };
+        let mut tray = std::pin::pin!(tray);
+
+        let mut tunnel = Tunnel::new(Local::Accept(listeners));
+        let mut socket = Some(socket);
+        let mut deadline = tokio::time::Instant::now();
+        let end = loop {
+            let transfer = async {
+                match &mut socket {
+                    Some(socket) => transfer(&mut tunnel, socket, &mut appearance).await,
+                    None => {
+                        sleep_until(deadline).await;
+                        Closed::Expired
+                    }
+                }
+            };
+            let closed = tokio::select! {
+                biased; // 程序退出时 `display` 也会跟着结束
+                _ = &mut tray => unreachable!("一直等着"),
+                status = holder.wait() => break End::Exited(status),
+                status = display.wait() => break End::Broken(format!("窗口接不回来: {status:?}")),
+                Ok(reason) = &mut stopped => break End::Stopped(reason),
+                closed = transfer => closed,
+                Some(new) = reconnected.recv() => {
+                    eprintln!("maypiped: 重新连上了");
+                    socket = Some(new);
+                    continue;
+                }
+            };
+            match closed {
+                Closed::Left => break End::Left,
+                Closed::Expired => break End::Expired,
+                Closed::Broken(reason) => break End::Broken(reason),
+                Closed::Lost(reason) => {
+                    eprintln!("maypiped: 断线，等待重连: {reason}");
+                    socket = None;
+                    deadline = tokio::time::Instant::now() + KEEP;
+                }
+            }
+        };
+        eprintln!("maypiped: 会话结束: {end:?}，持续 {} 秒", started.elapsed().as_secs());
+        let exited = matches!(end, End::Exited(_));
+        let (code, reason) = match end {
+            End::Exited(Ok(status)) if status.success() => (CLOSE_NORMAL, "程序已退出".to_owned()),
+            End::Exited(Ok(status)) => (CLOSE_FAILED, format!("程序异常退出: {status}")),
+            End::Exited(Err(err)) => (CLOSE_FAILED, format!("程序异常退出: {err}")),
+            End::Stopped(reason) => (CLOSE_FAILED, reason.to_owned()),
+            End::Broken(reason) => (CLOSE_FAILED, reason),
+            End::Left | End::Expired => (CLOSE_NORMAL, String::new()),
+        };
+        if let Some(socket) = &mut socket {
+            close(socket, code, reason).await;
+        }
+        drop(reconnected); // 从现在起重连会得到 410
+        if exited {
+            *running = None;
+        }
+        Ok(())
     }
 
     /// 还在的会话，重连时用；已经结束的返回 `None`。
@@ -120,16 +230,17 @@ impl Sessions {
 
     /// 程序是否已经开始显示。waypipe 为连上它的每个程序各开一个子进程。
     pub fn is_shown(&self) -> bool {
-        let waypipe = self.waypipe.load(Ordering::Relaxed);
-        let children = std::fs::read_to_string(format!("/proc/{waypipe}/task/{waypipe}/children"));
-        children.unwrap_or_default().split_whitespace().any(|child| {
-            std::fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|name| name.trim() == "waypipe")
-        })
+        let holder = self.shown.load(Ordering::Relaxed);
+        holder != 0
+            && waypipe_children(holder).into_iter().any(|waypipe| !waypipe_children(waypipe).is_empty())
     }
 
     pub async fn stop(&self) {
         self.replace(None, "微服上的应用已停止");
-        let _ = self.running.lock().await;
+        if let Some(mut running) = self.running.lock().await.take() {
+            let _ = relay().args(["stop", RELAY]).status().await;
+            let _ = running.holder.wait().await;
+        }
     }
 
     fn replace(&self, new: Option<Current>, reason: &'static str) {
@@ -140,106 +251,42 @@ impl Sessions {
     }
 }
 
-async fn run(
-    mut socket: WebSocket,
-    mut reconnected: mpsc::Receiver<WebSocket>,
-    program: &Program,
-    compress: &str,
-    mut appearance: Appearance,
-    mut stopped: oneshot::Receiver<&'static str>,
-    waypipe: &AtomicU32,
-) -> io::Result<()> {
-    // 排队期间又来了更新的连接。
-    if let Ok(reason) = stopped.try_recv() {
-        close(&mut socket, CLOSE_FAILED, reason.into()).await;
-        return Ok(());
-    }
-    if !matches!(timeout(LOST, greet(&mut socket, program, &mut appearance)).await, Ok(Ok(()))) {
-        return Ok(()); // 对方已经断开
-    }
-    // 顺序与 maypipe 里的 `forward` 一致。
-    let listeners = vec![listen(WAYPIPE)?, listen(IBUS)?, listen(TRAY)?];
-    let _ = std::fs::remove_file(BUS_ADDRESS_FILE); // 上一次的总线已经不在了
-    let ibus = format!("unix:path={IBUS}");
-    // Qt 只认地址文件，并检查其中的进程是否还在。
-    let address = format!("IBUS_ADDRESS={ibus}\nIBUS_DAEMON_PID={}\n", std::process::id());
-    std::fs::write(IBUS_ADDRESS_FILE, address)?;
-    let mut child = Command::new("waypipe")
-        .args(["-c", compress, "-s", WAYPIPE, "server", "--"])
-        .args(&program.command)
-        // 优先用 Wayland 协议输入；微信自带的 Qt 较老，只能用 IBus，由 Mac 上的 maypipe 应答。
-        .env("GTK_IM_MODULE", "wayland:ibus")
-        .env("QT_IM_MODULES", "wayland;ibus")
-        .env("QT_IM_MODULE", "ibus")
-        .env("IBUS_ADDRESS", ibus)
-        .env("IBUS_ADDRESS_FILE", IBUS_ADDRESS_FILE)
-        .env("MAYPIPED_BUS_ADDRESS_FILE", BUS_ADDRESS_FILE)
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+fn waypipe_children(parent: u32) -> Vec<u32> {
+    let children =
+        std::fs::read_to_string(format!("/proc/{parent}/task/{parent}/children")).unwrap_or_default();
+    let is_waypipe = |child: &u32| {
+        std::fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|name| name.trim() == "waypipe")
+    };
+    children.split_whitespace().filter_map(|child| child.parse().ok()).filter(is_waypipe).collect()
+}
 
-    let group = child.id().expect("刚启动，还没等过它") as i32;
-    waypipe.store(group as u32, Ordering::Relaxed);
-    let started = Instant::now();
-    // 没有托盘也能用，所以它断开了不影响别的。
-    let tray = async {
-        if let Err(err) = tray::forward(Path::new(BUS_ADDRESS_FILE), Path::new(TRAY)).await {
-            eprintln!("maypiped: 托盘连不上: {err}");
-        }
-        std::future::pending::<()>().await
-    };
-    let mut tray = std::pin::pin!(tray);
+fn relay() -> Command {
+    let mut command = Command::new("maypipe-relay");
+    command.stdin(Stdio::null());
+    command
+}
 
-    let mut tunnel = Tunnel::new(Local::Accept(listeners));
-    let mut socket = Some(socket);
-    let mut deadline = tokio::time::Instant::now();
-    let end = loop {
-        let transfer = async {
-            match &mut socket {
-                Some(socket) => transfer(&mut tunnel, socket, &mut appearance).await,
-                None => {
-                    sleep_until(deadline).await;
-                    Closed::Expired
-                }
-            }
-        };
-        let closed = tokio::select! {
-            _ = &mut tray => unreachable!("一直等着"),
-            status = child.wait() => break End::Exited(status),
-            Ok(reason) = &mut stopped => break End::Stopped(reason),
-            closed = transfer => closed,
-            Some(new) = reconnected.recv() => {
-                eprintln!("maypiped: 重新连上了");
-                socket = Some(new);
-                continue;
-            }
-        };
-        match closed {
-            Closed::Left => break End::Left,
-            Closed::Expired => break End::Expired,
-            Closed::Broken(reason) => break End::Broken(reason),
-            Closed::Lost(reason) => {
-                eprintln!("maypiped: 断线，等待重连: {reason}");
-                socket = None;
-                deadline = tokio::time::Instant::now() + KEEP;
-            }
-        }
-    };
-    eprintln!("maypiped: 会话结束: {end:?}，持续 {} 秒", started.elapsed().as_secs());
-    let (code, reason) = match end {
-        End::Exited(Ok(status)) if status.success() => (CLOSE_NORMAL, "程序已退出".to_owned()),
-        End::Exited(Ok(status)) => (CLOSE_FAILED, format!("程序异常退出: {status}")),
-        End::Exited(Err(err)) => (CLOSE_FAILED, format!("程序异常退出: {err}")),
-        End::Stopped(reason) => (CLOSE_FAILED, reason.to_owned()),
-        End::Broken(reason) => (CLOSE_FAILED, reason),
-        End::Left | End::Expired => (CLOSE_NORMAL, String::new()),
-    };
-    if let Some(socket) = &mut socket {
-        close(socket, code, reason).await;
+impl Running {
+    fn start(program: &Program, compress: &str) -> io::Result<Self> {
+        let _ = std::fs::remove_file(BUS_ADDRESS_FILE); // 上一次的总线已经不在了
+        let dir = PathBuf::from(RELAY);
+        let holder = relay()
+            .args(["hold", RELAY, &program.command[0]])
+            .args(["waypipe", "--no-gpu", "-c", compress, "-s"])
+            .arg(dir.join("programs"))
+            .args(["server", "--"])
+            .args(&program.command)
+            // 优先用 Wayland 协议输入；微信自带的 Qt 较老，只能用 IBus，由 Mac 上的 maypipe 应答。
+            .env("GTK_IM_MODULE", "wayland:ibus")
+            .env("QT_IM_MODULES", "wayland;ibus")
+            .env("QT_IM_MODULE", "ibus")
+            // 每次连接的地址都不同，程序看到这个文件变了就会重连。这个变量会盖过文件，不能有。
+            .env_remove("IBUS_ADDRESS")
+            .env("IBUS_ADDRESS_FILE", dir.join("address"))
+            .env("MAYPIPED_BUS_ADDRESS_FILE", BUS_ADDRESS_FILE)
+            .spawn()?;
+        Ok(Self { holder, compress: compress.into() })
     }
-    drop(reconnected); // 从现在起重连会得到 410
-    stop(&mut child, group).await;
-    Ok(())
 }
 
 /// 在一条连接上转发，直到它断开。
@@ -321,45 +368,4 @@ fn appearance_notice(appearance: &mut Appearance) -> Option<Message> {
 fn listen(path: &str) -> io::Result<UnixListener> {
     let _ = std::fs::remove_file(path);
     UnixListener::bind(path)
-}
-
-/// 先请整组进程退出，超时再强制结束。
-///
-/// waypipe 往往最先退出，这时微信可能还在保存数据，所以要等到整组都退出，才能启动下一个。
-async fn stop(child: &mut Child, group: i32) {
-    let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
-    let all_exited = async {
-        let _ = child.wait().await;
-        while signal(0) {
-            sleep(Duration::from_millis(50)).await;
-        }
-    };
-    signal(libc::SIGTERM);
-    if timeout(EXIT_GRACE, all_exited).await.is_err() {
-        signal(libc::SIGKILL);
-        let _ = child.wait().await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn stopping_waits_for_the_whole_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ready, saved) = (dir.path().join("ready"), dir.path().join("saved"));
-        // 组长立刻退出，留下的进程收到信号后还要一会儿才保存完。
-        let script =
-            r#"(trap 'sleep 0.5; touch "$1"; exit' TERM; touch "$0"; while :; do sleep 0.05; done) &"#;
-        let mut child =
-            Command::new("sh").args(["-c", script]).args([&ready, &saved]).process_group(0).spawn().unwrap();
-        let group = child.id().unwrap() as i32;
-        child.wait().await.unwrap();
-        while !ready.exists() {
-            sleep(Duration::from_millis(10)).await;
-        }
-        stop(&mut child, group).await;
-        assert!(saved.exists());
-    }
 }

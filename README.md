@@ -5,7 +5,7 @@
 - 点应用图标就弹出微信，窗口和 Dock 图标都和本机程序一样
 - 直接用 Mac 的输入法，图片可以直接粘贴
 - 和 Mac 互传文件：复制粘贴，或者从访达拖进聊天窗口
-- 断网或 Mac 睡眠后自动重连，微信不用重新打开
+- 断网或 Mac 睡眠后自动重连；退出后微信留在微服上继续运行，换一台 Mac 也能接着用
 - 可以给窗口加彩色边框和水印，每个用户一份独立实例
 
 需要 Apple 芯片的 Mac。首次打开时按页面提示安装约 3 MB 的显示组件，以后自动更新。
@@ -20,6 +20,7 @@
 |---|---|
 | `image/client/*.tgz` | Mac 端组件，只能用来显示本应用里的微信 |
 | `image/maypiped` | 微服上的服务端，源码在 `maypiped/` |
+| `image/maypipe-relay` | 没有 Mac 连着时保管微信 |
 | `image/waypipe` | 微服上的 waypipe |
 | `maypipe.commit` | 制品对应的 maypipe 提交 |
 | `waypipe.commit` | 制品对应的 waypipe-darwin 提交 |
