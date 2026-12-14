@@ -5,7 +5,7 @@
 #   image/client/*.tgz   Mac 上的微信专用版，打了 patches/ 里的补丁
 #   image/maypiped       微服上的服务端
 #   image/maypipe-relay  没有 Mac 连着时保管微信
-# 要先运行 update-waypipe.sh。
+# 要先运行 update-waypipe.sh，还需要 Node.js（编译网页）。
 # 只改应用本身（镜像、应用信息）时不用运行，也不需要 maypipe 的源码。
 set -eo pipefail
 source=$(cd "${1:-$(dirname "$0")/../maypipe}" && pwd)

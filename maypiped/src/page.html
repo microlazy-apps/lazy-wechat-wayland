@@ -89,6 +89,7 @@
       <h1>远程微信 Wayland</h1>
       <p id="status" role="status" data-kind="busy">正在检查…</p>
     </div>
+    <button id="web">在网页里打开</button>
     <button id="open" class="primary" disabled>打开微信</button>
   </section>
 
@@ -242,7 +243,17 @@
     setTimeout(() => $('#copy').textContent = '复制', 1500)
   }
 
-  if (state === 'ready') {
+  // iPad 也自称 Mac，但它有触摸屏。
+  const isMac = navigator.platform.startsWith('Mac') && navigator.maxTouchPoints === 0
+  const WEB = '/web/?attach'
+  $('#web').onclick = () => location.assign(WEB)
+  $('#web').hidden = state !== 'ready'
+  if (!isMac) $('#open').hidden = true
+
+  if (state === 'ready' && !isMac) {
+    show('on', '在网页里打开微信', false)
+    location.replace(WEB)
+  } else if (state === 'ready') {
     poll()
   } else if (state === 'installing') {
     show('busy', '正在从腾讯官网下载微信，约 230 MB，完成后自动打开', false)

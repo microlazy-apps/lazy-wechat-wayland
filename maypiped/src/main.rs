@@ -1,6 +1,7 @@
 //! maypiped：在容器里运行一个 Wayland 程序，经 WebSocket 交给 Mac 上的 maypipe 显示。
 //!
 //! - `/` 和 `/settings` 由懒猫登录保护：网页让懒猫客户端在 Mac 上启动 maypipe，并把令牌交给它；
+//! - `/web/` 同样由懒猫登录保护：不是 Mac 的设备直接在网页里显示程序；
 //! - `/connect` 不经懒猫登录（Mac 上的程序没有浏览器的登录状态），自己校验令牌；
 //! - `/connect/install/下载码` 是安装 Mac 端的脚本，`/connect/client/下载码` 供安装和更新时下载，
 //!   下载码每次启动都换。
@@ -62,6 +63,7 @@ struct App {
     install: Mutex<Install>,
     sessions: session::Sessions,
     settings: settings::Settings,
+    web_ime: maypipe_web::ime::Ibus,
 }
 
 impl App {
@@ -104,6 +106,7 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
         install: Mutex::new(if install.is_some() { Install::Running } else { Install::Done }),
         sessions: Default::default(),
         settings: settings::Settings::load(data.join("settings.json")),
+        web_ime: session::start_web_ime()?,
     });
     if let Some(install) = install {
         tokio::spawn(run_install(app.clone(), install));
@@ -113,6 +116,10 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
         .route("/", get(page))
         .route("/shown", get(is_shown))
         .route("/settings", get(read_settings).put(change_settings))
+        .route("/web/", get(web_page))
+        .route("/web/connect", get(connect_web))
+        .route("/web/ime", get(web_ime))
+        .merge(maypipe_web::files("/web/"))
         .route("/connect", get(connect))
         .route("/connect/files", post(transfer_files))
         .route("/connect/install/{code}", get(install_script))
@@ -224,6 +231,47 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     (headers, Html(html)).into_response()
 }
 
+async fn web_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(denied) = check_owner(&app, &headers) {
+        return denied.into_response();
+    }
+    let mut page = maypipe_web::index();
+    page.headers_mut().insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    page
+}
+
+async fn connect_web(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    if let Err(denied) = check_owner(&app, &headers).and_then(|()| check_origin(&headers)) {
+        return denied.into_response();
+    }
+    if *app.install.lock().unwrap() != Install::Done {
+        return (StatusCode::SERVICE_UNAVAILABLE, "程序还没有装好").into_response();
+    }
+    upgrade.on_upgrade(move |socket| async move { app.sessions.run_web(socket, &app.program).await })
+}
+
+async fn web_ime(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    if let Err(denied) = check_owner(&app, &headers).and_then(|()| check_origin(&headers)) {
+        return denied.into_response();
+    }
+    upgrade.on_upgrade(move |socket| async move {
+        if let Err(err) = maypipe_web::ime::relay_ibus(socket, &app.web_ime).await {
+            eprintln!("maypiped: 网页的输入法断开了: {err}");
+        }
+    })
+}
+
+/// 浏览器允许别的网站连到这里，还会带上懒猫的登录状态，所以要看是哪个网页发起的。
+fn check_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    let text = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok());
+    let origin = text("origin").and_then(|origin| origin.split_once("://")).map(|(_, host)| host);
+    if origin.is_some() && origin == text("host") {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, "只能从这个应用的网页连接"))
+    }
+}
+
 /// 命令行程序没有懒猫的登录状态，用令牌证明身份。
 fn check_token(app: &App, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     let given = headers.get("authorization").and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
@@ -285,4 +333,25 @@ async fn connect(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSo
     });
     response.headers_mut().insert("maypipe-session", session);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_own_page_may_connect() {
+        let check = |origin: Option<&'static str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("app.example"));
+            if let Some(origin) = origin {
+                headers.insert("origin", HeaderValue::from_static(origin));
+            }
+            check_origin(&headers).is_ok()
+        };
+        assert!(check(Some("https://app.example")));
+        assert!(!check(Some("https://evil.example")));
+        assert!(!check(Some("null")));
+        assert!(!check(None));
+    }
 }

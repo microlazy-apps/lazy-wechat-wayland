@@ -1,4 +1,4 @@
-//! 启动程序，把画面转发给连上来的 Mac。
+//! 启动程序，把画面转发给连上来的 Mac，或者浏览器里的网页。
 //!
 //! 程序由 `maypipe-relay` 保管，没有 Mac 连着时也一直运行，换一条连接就重新显示它的窗口。
 
@@ -15,6 +15,7 @@ use std::{
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{Sink, SinkExt, StreamExt};
+use maypipe_web::ime::Ibus;
 use serde_json::json;
 use tokio::{
     net::UnixListener,
@@ -30,14 +31,20 @@ use crate::{app_info, tray};
 const RELAY: &str = "/tmp/maypiped-relay";
 const WAYPIPE: &str = "/tmp/maypiped-waypipe";
 const IBUS: &str = "/tmp/maypiped-ibus";
+/// 网页上用的输入法，一直在这里等程序来连
+const WEB_IBUS: &str = "/tmp/maypiped-web-ibus";
 const TRAY: &str = "/tmp/maypiped-tray";
 /// 程序把它的会话总线地址写到这里，没有总线的程序不写。
 const BUS_ADDRESS_FILE: &str = "/tmp/maypiped-bus-address";
+/// 网页支持的压缩方式，也和 Mac 上的微信专用版一致，这样程序由哪边启动都行。
+const WEB_COMPRESS: &str = "zstd=6";
 const PING: Duration = Duration::from_secs(5);
 /// 这么久收不到任何消息（包括 ping 的回应），就当对方已经断开。
 const LOST: Duration = Duration::from_secs(15);
 /// 断线后会话留这么久。这期间重连，窗口原样不动；再晚就要重新打开，窗口会重建。
 const KEEP: Duration = Duration::from_secs(12 * 60 * 60);
+
+const REPLACED: &str = "已在别处打开";
 
 /// 正常关闭；其他关闭码表示出了问题，原因写在消息里。
 const CLOSE_NORMAL: u16 = 1000;
@@ -111,7 +118,7 @@ impl Sessions {
     ) {
         let (stop, stopped) = oneshot::channel();
         let (reconnect, reconnected) = mpsc::channel(1);
-        self.replace(Some(Current { id, stop, reconnect }), "已在别处打开");
+        self.replace(Some(Current { id, stop, reconnect }), REPLACED);
         let result = self.show(socket, reconnected, stopped, program, compress, appearance).await;
         self.shown.store(0, Ordering::Relaxed);
         if let Err(err) = result {
@@ -140,13 +147,7 @@ impl Sessions {
         }
         // 顺序与 maypipe 里的 `forward` 一致。
         let listeners = vec![listen(WAYPIPE)?, listen(IBUS)?, listen(TRAY)?];
-        if running.as_mut().is_some_and(|running| !matches!(running.holder.try_wait(), Ok(None))) {
-            *running = None; // 没有连接时退出了
-        }
-        let Running { holder, compress: used } = match &mut *running {
-            Some(running) => running,
-            none => none.insert(Running::start(program, compress)?),
-        };
+        let Running { holder, compress: used } = Running::start_once(&mut running, program, compress)?;
         if used != compress {
             close(&mut socket, CLOSE_FAILED, format!("程序正在以 -c {used} 运行，请用同样的压缩方式")).await;
             return Ok(());
@@ -221,6 +222,56 @@ impl Sessions {
         Ok(())
     }
 
+    /// 在网页上显示程序，直到程序退出或网页关闭。网页自己会重连，所以这里不等它。
+    pub async fn run_web(&self, socket: WebSocket, program: &Program) {
+        let (stop, stopped) = oneshot::channel();
+        let (reconnect, _) = mpsc::channel(1);
+        self.replace(Some(Current { id: String::new(), stop, reconnect }), REPLACED);
+        if let Err(err) = self.show_web(socket, stopped, program).await {
+            eprintln!("maypiped: 网页连接失败: {err}");
+        }
+        self.shown.store(0, Ordering::Relaxed);
+    }
+
+    async fn show_web(
+        &self,
+        socket: WebSocket,
+        stopped: oneshot::Receiver<&'static str>,
+        program: &Program,
+    ) -> io::Result<()> {
+        let mut running = self.running.lock().await;
+        let listener = listen(WAYPIPE)?;
+        let Running { holder, compress } = Running::start_once(&mut running, program, WEB_COMPRESS)?;
+        let supported = compress.starts_with("zstd");
+        self.shown.store(holder.id().unwrap_or_default(), Ordering::Relaxed);
+        let mut display = relay().args(["attach", RELAY, WAYPIPE, WEB_IBUS]).kill_on_drop(true).spawn()?;
+        let started = Instant::now();
+        let mut exited = false;
+        let ended = async {
+            if !supported {
+                return "程序正在以网页不支持的压缩方式运行，请先退出它".to_owned();
+            }
+            tokio::select! {
+                biased; // 程序退出时 `display` 也会跟着结束
+                Ok(reason) = stopped => match reason {
+                    REPLACED => maypipe_web::REPLACED.to_owned(),
+                    reason => reason.to_owned(),
+                },
+                _ = holder.wait() => {
+                    exited = true;
+                    maypipe_web::EXITED.to_owned()
+                }
+                status = display.wait() => format!("窗口接不回来: {status:?}"),
+            }
+        };
+        maypipe_web::show(socket, listener, None, ended).await;
+        eprintln!("maypiped: 网页关闭了，持续 {} 秒", started.elapsed().as_secs());
+        if exited {
+            *running = None;
+        }
+        Ok(())
+    }
+
     /// 还在的会话，重连时用；已经结束的返回 `None`。
     pub fn find(&self, id: &str) -> Option<mpsc::Sender<WebSocket>> {
         let current = self.current.lock().unwrap();
@@ -251,6 +302,12 @@ impl Sessions {
     }
 }
 
+/// 程序的输入框由它告诉网页，网页打的字也经它交给程序。
+pub fn start_web_ime() -> io::Result<Ibus> {
+    let _ = std::fs::remove_file(WEB_IBUS);
+    Ibus::start(Path::new(WEB_IBUS))
+}
+
 fn waypipe_children(parent: u32) -> Vec<u32> {
     let children =
         std::fs::read_to_string(format!("/proc/{parent}/task/{parent}/children")).unwrap_or_default();
@@ -267,6 +324,21 @@ fn relay() -> Command {
 }
 
 impl Running {
+    /// 程序还在运行就接着用，没有才启动。
+    fn start_once<'a>(
+        running: &'a mut Option<Self>,
+        program: &Program,
+        compress: &str,
+    ) -> io::Result<&'a mut Self> {
+        if running.as_mut().is_some_and(|running| !matches!(running.holder.try_wait(), Ok(None))) {
+            *running = None; // 没有连接时退出了
+        }
+        Ok(match running {
+            Some(running) => running,
+            none => none.insert(Self::start(program, compress)?),
+        })
+    }
+
     fn start(program: &Program, compress: &str) -> io::Result<Self> {
         let _ = std::fs::remove_file(BUS_ADDRESS_FILE); // 上一次的总线已经不在了
         let dir = PathBuf::from(RELAY);
