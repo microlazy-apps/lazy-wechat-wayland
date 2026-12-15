@@ -31,7 +31,7 @@ use crate::{app_info, tray};
 const RELAY: &str = "/tmp/maypiped-relay";
 const WAYPIPE: &str = "/tmp/maypiped-waypipe";
 const IBUS: &str = "/tmp/maypiped-ibus";
-/// 网页上用的输入法，一直在这里等程序来连
+/// 网页上用的输入法。网页显示时，relay 把程序的输入框转到这里
 const WEB_IBUS: &str = "/tmp/maypiped-web-ibus";
 const TRAY: &str = "/tmp/maypiped-tray";
 /// 程序把它的会话总线地址写到这里，没有总线的程序不写。
@@ -56,7 +56,7 @@ pub struct Sessions {
     current: Mutex<Option<Current>>,
     /// 程序换了连接也接着运行。转发时一直锁着，所以同时只有一条连接。
     running: tokio::sync::Mutex<Option<Running>>,
-    /// 正在显示的程序的进程号，没有 Mac 连着时是 0。
+    /// 正在显示的程序的进程号，没有显示端连着时是 0。
     shown: AtomicU32,
 }
 
@@ -348,11 +348,11 @@ impl Running {
             .arg(dir.join("programs"))
             .args(["server", "--"])
             .args(&program.command)
-            // 优先用 Wayland 协议输入；微信自带的 Qt 较老，只能用 IBus，由 Mac 上的 maypipe 应答。
+            // 优先用 Wayland 协议输入；微信自带的 Qt 较老，只能用 IBus。
             .env("GTK_IM_MODULE", "wayland:ibus")
             .env("QT_IM_MODULES", "wayland;ibus")
             .env("QT_IM_MODULE", "ibus")
-            // 每次连接的地址都不同，程序看到这个文件变了就会重连。这个变量会盖过文件，不能有。
+            // relay 一直提供输入法，再转给正在显示的一边。这个变量会盖过地址文件，不能有。
             .env_remove("IBUS_ADDRESS")
             .env("IBUS_ADDRESS_FILE", dir.join("address"))
             .env("MAYPIPED_BUS_ADDRESS_FILE", BUS_ADDRESS_FILE)
