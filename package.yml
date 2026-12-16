@@ -1,5 +1,5 @@
 package: community.maypipe.wechat
-version: "0.1.9"
+version: "0.2.0"
 name: 远程微信 Wayland
 description: 在微服上运行微信，在 Mac 上显示成原生窗口，可以和 Mac 互传文件。微信留在微服上运行，断网、合盖或换一台 Mac 都不掉线。Mac 首次使用要按页面提示安装约 3 MB 的显示组件，需要 Apple 芯片；其他电脑、手机和平板直接在网页里使用
 author: loyalpartner
