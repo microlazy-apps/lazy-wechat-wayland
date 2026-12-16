@@ -119,7 +119,6 @@ async fn serve(install: Option<String>, command: Vec<String>) -> std::io::Result
         .route("/web/", get(web_page))
         .route("/web/connect", get(connect_web))
         .route("/web/ime", get(web_ime))
-        .route("/web/log", post(web_log))
         .merge(maypipe_web::files("/web/"))
         .route("/connect", get(connect))
         .route("/connect/files", post(transfer_files))
@@ -260,17 +259,6 @@ async fn web_ime(State(app): State<Arc<App>>, headers: HeaderMap, upgrade: WebSo
             eprintln!("maypiped: 网页的输入法断开了: {err}");
         }
     })
-}
-
-/// 临时：手机上输入法的事件（不含打的字），查问题用。
-async fn web_log(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> StatusCode {
-    if check_owner(&app, &headers).is_err() {
-        return StatusCode::FORBIDDEN;
-    }
-    for line in body.lines().take(200) {
-        eprintln!("maypiped: 网页: {}", line.chars().take(200).collect::<String>());
-    }
-    StatusCode::NO_CONTENT
 }
 
 /// 浏览器允许别的网站连到这里，还会带上懒猫的登录状态，所以要看是哪个网页发起的。
